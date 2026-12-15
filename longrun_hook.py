@@ -306,6 +306,29 @@ def _agent(root: Path, strict_memory: bool = False):
     )
 
 
+def do_begin_turn(root: Path, actor: Path | None = None) -> str:
+    """推进到新轮次，收回上一轮的写租约。
+
+    每条普通用户消息都调一次。不做的话，一次 `/yes` 会永久有效：
+    `turn_index` 不变，`write_lease_turn` 就一直等于它，门禁永远不会再拦。
+    这正是「一轮授权」失效的原因。
+    """
+    agent = _agent(root)
+    state = agent.status()
+    if state is None:
+        return ""
+    if state.get("status") != "in_progress":
+        return ""
+    before = state.get("write_lease_turn")
+    try:
+        agent.begin_turn("新的用户消息")
+    except Exception:  # noqa: BLE001 - 轮次推不进不该阻断对话
+        return ""
+    if before is not None:
+        _audit(root, "turn", "新轮次，收回上一轮租约", turn=_turn_of(agent.status()), actor=actor)
+    return ""
+
+
 def do_init(root: Path, actor: Path | None = None) -> str:
     agent = _agent(root)
     state = agent.status()
@@ -493,10 +516,20 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
     prompt = str(payload.get("prompt") or "").strip()
     head, _, rest = prompt.partition(" ")
     head = head.lower()
+    actor = project_root(payload)
+
+    # 普通消息：推进轮次，收回上一轮的写租约。
+    # 这是「一轮授权」成立的前提 —— 没有这一步，turn_index 永远不变，
+    # write_lease_turn 就一直匹配，一次 /yes 会永久生效。
+    # `/yes` / `/no` / `/longrun-*` 是授权指令，不推进轮次。
     if not head.startswith("/"):
+        do_begin_turn(actor)
+        return 0
+    if head not in ("/yes", "/no", "/longrun-init",
+                    "/longrun-flash", "/longrun-off"):
+        do_begin_turn(actor)
         return 0
 
-    actor = project_root(payload)
     try:
         if head == "/yes":
             target, reason = parse_target(rest.strip(), actor)

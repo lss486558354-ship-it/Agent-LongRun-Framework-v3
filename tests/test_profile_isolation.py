@@ -91,3 +91,20 @@ def test_invalid_profile_rejected(bad):
 def test_valid_profile_names_pass():
     for name in ("claude", "codex", "agent_1", "my-agent", "v2.0"):
         assert _normalize_profile(name) == name
+
+
+def test_begin_turn_revokes_previous_lease(tmp_path):
+    """每轮新消息必须收回上一轮租约，否则一次 /yes 永久有效。"""
+    agent = _agent(tmp_path, profile="claude")
+    agent.start_task("task")
+    agent.enable_writes("approved")
+
+    assert agent.status()["access_mode"] == "writable"
+    turn_before = agent.status()["turn_index"]
+
+    agent.begin_turn("next message")
+
+    state = agent.status()
+    assert state["turn_index"] == turn_before + 1
+    assert state["access_mode"] == "read_only"
+    assert state["write_lease_turn"] is None

@@ -28,8 +28,35 @@ from pathlib import Path
 
 SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 COMMANDS_DIR = Path.home() / ".claude" / "commands"
-STATE_DIR = Path.home() / ".local" / "share" / "longrun"
 CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
+
+
+def _default_state_dir() -> Path:
+    """运行时目录**必须不含空格**。
+
+    hook 命令由 shell 解析（Linux/macOS 上 Claude Code 走 `/bin/sh -c`）。
+    路径里有空格时 `C:/Users/Marine Liu/.../hook.cmd` 会被切成
+    `C:/Users/Marine` + `Liu/...`，直接 Exit 127 —— 而 hook 失败意味着
+    门禁根本没运行，写操作照常通过（fail-open）。
+
+    Windows 用户名几乎总带空格，所以优先落到盘根下的短路径。
+    """
+    override = os.environ.get("LONGRUN_HOME")
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        for drive in ("D:", "C:", "E:"):
+            candidate = Path(f"{drive}/longrun")
+            try:
+                if candidate.parent.is_dir():
+                    return candidate
+            except OSError:
+                continue
+        return Path.home() / ".longrun"
+    return Path.home() / ".local" / "share" / "longrun"
+
+
+STATE_DIR = _default_state_dir()
 
 # 运行时需要的模块：hook、它的依赖，以及授权动作要用到的 LongRun 本体。
 MODULES = (
@@ -162,11 +189,23 @@ def save_settings(data: dict) -> None:
     )
 
 
-def _is_ours(entry: dict, marker: str) -> bool:
-    return marker in json.dumps(entry, ensure_ascii=False)
+# 任何指向 LongRun 运行时的 hook 都算我们的。用宽匹配而不是精确 marker：
+# 旧版本装过的条目（不同路径布局）必须能被清掉，否则会和新条目并存，
+# 其中一个指向已经不存在的文件，每次调用都 Exit 127。
+_OUR_MARKERS = ("longrun/hook", "longrun\hook", "longrun/claude/hook",
+                "longrun\claude\hook", "longrun-init.cmd")
+
+
+def _is_ours(entry: dict, marker: str = "") -> bool:
+    text = json.dumps(entry, ensure_ascii=False).replace("\\\\", "\\")
+    return any(m in text for m in _OUR_MARKERS) or (marker and marker in text)
 
 
 def _hook_entry(command: str, matcher: str | None = None) -> dict:
+    # 命令必须整体加引号：Claude Code 在 POSIX 下用 `/bin/sh -c` 执行 hook，
+    # 路径含空格时会被 shell 切开，Exit 127，门禁等于没装。
+    if " " in command and not command.startswith('"'):
+        command = f'"{command}"'
     item: dict = {"hooks": [{"type": "command", "command": command, "timeout": 30000}]}
     if matcher:
         item["matcher"] = matcher
