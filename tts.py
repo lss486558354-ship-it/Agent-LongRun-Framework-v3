@@ -251,13 +251,13 @@ def say_received(state_dir: Path, writable: bool, turn: int | None, flash_left: 
 
 
 def say_done(state_dir: Path, summary: str = "") -> None:
-    """完成任务：播报「项目名 完成任务」。摘要可选，放在后面。"""
+    """本轮结束：播报「项目名 本轮任务结束」。
+
+    summary 参数保留但不再播报 —— 摘要通常来自 next_step，读出来既长又
+    泄露下一步计划，听众只要知道这一轮完了就够了。
+    """
     project = state_dir.resolve().parent.parent.name if state_dir.name else "项目"
-    text = summary.strip()
-    if text:
-        speak(f"{project} 完成任务，{text}", state_dir)
-    else:
-        speak(f"{project} 完成任务", state_dir)
+    speak(f"{project} 本轮任务结束", state_dir)
 
 
 def say_test(state_dir: Path) -> None:
