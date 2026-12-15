@@ -336,6 +336,7 @@ class LongRunAgent:
         *,
         root: str | Path | None = None,
         store: StateStore | None = None,
+        profile: str | None = None,
         max_memories: int = 5,
         max_search_terms: int = 4,
         hydrate_top: int = 1,
@@ -350,6 +351,10 @@ class LongRunAgent:
                   默认记忆库写到 `<root>/memory.db`。默认取环境变量
                   LONGRUN_HOME 或当前工作目录。
             store: 直接传入 StateStore，优先级高于 root。
+            profile: 状态隔离键。传入时状态目录变成
+                    `<root>/.longrun/<profile>/`。不同 CLI / Agent 用不同
+                    profile，各自的写租约互不影响 —— 否则 Claude Code 的
+                    `/yes` 会顺带把 Codex 解锁。
             max_memories: 单次任务最多带多少条摘要进上下文。
             max_search_terms: 最多用几个关键词去搜（每个关键词一次后端调用）。
             hydrate_top: 自动加载多少条原文。0 表示只给摘要，原文交给 Agent 按需取。
@@ -365,7 +370,7 @@ class LongRunAgent:
             project_root = Path(
                 root or os.environ.get("LONGRUN_HOME") or Path.cwd()
             ).expanduser().resolve()
-            self.store = StateStore(project_root)
+            self.store = StateStore(project_root, profile=profile)
 
         # 状态与默认记忆库必须指向同一个项目，否则 resume 会读错历史。
         self.memory: MemoryBackend = (

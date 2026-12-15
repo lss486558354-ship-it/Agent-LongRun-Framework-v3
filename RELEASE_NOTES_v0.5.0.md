@@ -85,6 +85,28 @@ Claude Code reads `settings.json` at session start. If the file changes
 mid-session, the gate warns that the session may still apply the old rules.
 It does not block: a timing artifact should not interrupt work.
 
+## Added: per-CLI state isolation
+
+Every CLI / agent holds its own lease:
+
+```text
+<project>/.longrun/claude/state.json    Claude Code
+<project>/.longrun/codex/state.json     Codex
+```
+
+Without isolation, `/yes` in Claude Code unlocked Codex as a side effect —
+two agents sharing one lock, each able to open the door for the other.
+
+- `StateStore(root, profile=...)`, `LongRunAgent(root=..., profile=...)`
+- Omitting `profile` keeps the v0.4 layout `<root>/.longrun/`
+- Profile names restricted to `[A-Za-z0-9_.-]`; `.` and `..` rejected because
+  the value is joined into a filesystem path
+- `agent-longrun hooks install --cli {claude,codex,all}` writes a launcher per
+  CLI, each setting its own `LONGRUN_PROFILE`
+
+Codex note: its hook must be manually trusted (`hooks/list` → `currentHash`).
+An untrusted hook is silently skipped, which is fail-open.
+
 ## Changed
 
 - Version bumped to `0.5.0` for the release coordinated with
@@ -112,7 +134,7 @@ It does not block: a timing artifact should not interrupt work.
 
 ```text
 python -m pytest tests -q
-107 passed (router installed)
+119 passed (router installed)
 ```
 
 End-to-end checks run against a temporary project:

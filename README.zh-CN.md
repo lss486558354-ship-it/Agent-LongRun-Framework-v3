@@ -340,14 +340,35 @@ agent-projects init
 - `interrupted-task-recovery`：读记忆 → 校验状态机 → 按需读原文 → 恢复执行
 - `phase-completion-archive`：阶段完成 → state CAS → 归档 → 清理 pending → 汇报
 
-## 强制写门禁（Claude Code）
+## 强制写门禁（Claude Code / Codex）
 
 上面那些是**规则**。规则可以被忽略。要把单轮写租约变成真正的拦截，装一次门禁：
 
 ```bash
 pip install -e .
-agent-longrun hooks install
+agent-longrun hooks install                 # Claude Code
+agent-longrun hooks install --cli codex     # Codex
+agent-longrun hooks install --cli all       # 全部
 ```
+
+### 每个 CLI 一个 profile
+
+不同 CLI / Agent 的状态**必须隔离**。不隔离的话，你在 Claude Code 里
+`/yes` 会顺带把 Codex 解锁 —— 两个 Agent 共享一把锁，谁都能替对方开门。
+
+```text
+<项目>/.longrun/claude/state.json    Claude Code 的租约
+<项目>/.longrun/codex/state.json     Codex 的租约
+```
+
+每个 CLI 的启动器各自设好 `LONGRUN_PROFILE`，hook 据此读写自己的状态。
+
+代码里对应 `StateStore(root, profile="codex")` 或
+`LongRunAgent(root=..., profile="codex")`。不传 `profile` 时沿用
+`<root>/.longrun/`，兼容旧布局。
+
+profile 名只允许 `[A-Za-z0-9_.-]`，且不能是 `.` 或 `..` —— 它会被拼进
+文件路径，必须挡住逃出 `.longrun/` 的写法。
 
 它做三件事：
 

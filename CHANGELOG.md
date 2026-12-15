@@ -31,6 +31,20 @@ and the project uses [Semantic Versioning](https://semver.org/).
   session started, the hook warns that the session may still apply the old
   rules. It does not block — a timing artifact should not interrupt work.
 
+### Added: per-CLI state isolation
+
+Each CLI / agent now holds its own lease under
+`<project>/.longrun/<profile>/state.json`. Without this, a `/yes` in Claude
+Code silently unlocked Codex — two agents sharing one lock means either can
+open the door for the other.
+
+- `StateStore(root, profile=...)` and `LongRunAgent(root=..., profile=...)`.
+  Omitting `profile` keeps the v0.4 layout `<root>/.longrun/`.
+- Profile names are restricted to `[A-Za-z0-9_.-]` and may not be `.` or `..`;
+  the value is joined into a filesystem path.
+- `agent-longrun hooks install --cli {claude,codex,all}` writes a launcher per
+  CLI carrying its own `LONGRUN_PROFILE`.
+
 ### Changed
 
 - Version bumped to `0.5.0` for the release coordinated with

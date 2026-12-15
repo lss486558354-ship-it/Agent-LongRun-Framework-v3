@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -121,6 +122,25 @@ class StateLockTimeout(StateMachineError):
 # 真等到超时说明有进程持锁卡死，应该报错而不是无限阻塞。
 DEFAULT_LOCK_TIMEOUT = 10.0
 LOCK_POLL_INTERVAL = 0.05
+
+# profile 名只允许这些字符：它会被拼进文件路径，必须挡住 `..`、分隔符、
+# 盘符和一切可能逃出 `.longrun/` 的写法。
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _normalize_profile(profile: str | None) -> str | None:
+    """校验并归一化状态隔离键。None/空串表示沿用旧布局。"""
+    if profile is None:
+        return None
+    text = str(profile).strip()
+    if not text:
+        return None
+    if not _PROFILE_RE.match(text) or text in (".", ".."):
+        raise ValueError(
+            f"非法的 profile 名 {profile!r}：只允许字母、数字、下划线、"
+            "点和短横线（1–64 字符），且不能是 . 或 .."
+        )
+    return text
 
 # 同进程多线程先串行化，再拿跨进程文件锁。
 # _LOCK_STATE 记录当前线程已经持有的锁（path → (depth, fd)），
@@ -439,9 +459,21 @@ class StateStore:
         root: str | Path,
         *,
         lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
+        profile: str | None = None,
     ) -> None:
+        """
+        Args:
+            profile: 状态隔离键。传入时状态目录变成
+                `<root>/.longrun/<profile>/`，让不同 CLI / Agent 各自
+                持有独立的租约 —— 否则 Claude Code 的 `/yes` 会顺带
+                把 Codex 解锁，反之亦然。
+
+                不传时沿用 `<root>/.longrun/`，兼容 v0.4 之前的布局。
+        """
         self.root = Path(root).resolve()
-        self.dir = self.root / ".longrun"
+        self.profile = _normalize_profile(profile)
+        base = self.root / ".longrun"
+        self.dir = base / self.profile if self.profile else base
         self.path = self.dir / "state.json"
         # v4 单槽 journal：CAS 成功后、archive 完成前的本地凭证。
         self.journal_path = self.dir / "checkpoint_journal.json"

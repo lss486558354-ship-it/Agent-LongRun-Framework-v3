@@ -61,8 +61,15 @@ def record(
     paths: list[str] | None = None,
     turn: int | None = None,
     global_only: bool = False,
+    state_dir: Path | None = None,
+    profile: str | None = None,
 ) -> None:
-    """写一条审计记录。调用方不应让它抛异常影响主流程。"""
+    """写一条审计记录。调用方不应让它抛异常影响主流程。
+
+    state_dir 指定项目内的审计目录（`<root>/.longrun` 或
+    `<root>/.longrun/<profile>`）；不传时退回 `<root>/.longrun`，
+    兼容旧调用。profile 会写进记录，便于跨 CLI 区分。
+    """
     actor_path = (actor or target).resolve()
     target_path = target.resolve()
     entry: dict[str, Any] = {
@@ -79,6 +86,8 @@ def record(
         entry["paths"] = list(paths)
     if turn is not None:
         entry["turn"] = turn
+    if profile:
+        entry["profile"] = profile
 
     try:
         _write(GLOBAL_LOG, entry)
@@ -86,7 +95,7 @@ def record(
         pass
     if not global_only:
         try:
-            _write(target_path / ".longrun" / "audit.jsonl", entry)
+            _write((state_dir or (target_path / ".longrun")) / "audit.jsonl", entry)
         except OSError:
             pass
 

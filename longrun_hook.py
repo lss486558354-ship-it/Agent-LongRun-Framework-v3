@@ -65,8 +65,26 @@ def project_root(payload: dict[str, Any]) -> Path:
     return Path(str(cwd)).expanduser().resolve()
 
 
-def load_state(root: Path) -> dict[str, Any] | None:
-    path = root / ".longrun" / "state.json"
+def current_profile() -> str | None:
+    """当前 CLI 的状态隔离键。
+
+    每个 CLI / Agent 用不同 profile，各自的写租约互不影响。用环境变量
+    `LONGRUN_PROFILE` 指定；安装器会给每个 CLI 的启动器设好默认值。
+    """
+    raw = (os.environ.get("LONGRUN_PROFILE") or "").strip()
+    if not raw:
+        return None
+    return raw
+
+
+def state_dir(root: Path, profile: str | None = None) -> Path:
+    profile = profile if profile is not None else current_profile()
+    base = root / ".longrun"
+    return base / profile if profile else base
+
+
+def load_state(root: Path, profile: str | None = None) -> dict[str, Any] | None:
+    path = state_dir(root, profile) / "state.json"
     if not path.is_file():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -113,12 +131,12 @@ def gate_reason(
     tool_input: dict[str, Any],
 ) -> str | None:
     """返回拒绝理由；None 表示放行。优先级：单轮租约 > flash > 拒绝。"""
-    flash = flash_mode.read(root)
+    flash = flash_mode.read(state_dir(root))
 
     if flash is not None and tool == "Bash":
         hit = danger_ops.detect(str(tool_input.get("command") or ""))
         if hit is not None:
-            left = flash_mode.remaining_seconds(root)
+            left = flash_mode.remaining_seconds(state_dir(root))
             return (
                 f"LongRun 门禁：flash 模式不放行危险操作（{hit}）。「{tool}」被拒绝。\n"
                 f"需要 /yes 显式授权（最高权限，只覆盖一轮）。flash 剩余 "
@@ -128,9 +146,11 @@ def gate_reason(
     if state is None:
         if flash is not None:
             return None
+        where = state_dir(root).relative_to(root).as_posix()
+        profile = current_profile() or "default"
         return (
-            f"LongRun 门禁：{root} 没有活动任务（.longrun/state.json 不存在）。"
-            f"「{tool}」被拒绝。\n"
+            f"LongRun 门禁：{root} 的 {profile} 配置没有活动任务"
+            f"（{where}/state.json 不存在）。「{tool}」被拒绝。\n"
             "发送 /longrun-init 初始化，或 /longrun-flash 临时开放写入。"
         )
 
@@ -254,6 +274,8 @@ def _audit(
             tool=tool,
             paths=paths,
             turn=turn,
+            state_dir=state_dir(root),
+            profile=current_profile(),
         )
     except Exception:  # noqa: BLE001 - 审计失败不阻断
         pass
@@ -279,6 +301,7 @@ def _agent(root: Path, strict_memory: bool = False):
     return LongRunAgent(
         InMemoryBackend(),
         root=root,
+        profile=current_profile(),
         strict_memory=False,
     )
 
@@ -344,7 +367,7 @@ def do_flash(root: Path, arg: str, actor: Path | None = None) -> str:
             reason = tail.strip()
         else:
             reason = arg
-    data = flash_mode.enable(root, minutes, reason)
+    data = flash_mode.enable(state_dir(root), minutes, reason)
     _audit(root, "flash", reason, actor=actor)
     suffix = f"（原因：{reason}）" if reason else ""
     return (
@@ -356,7 +379,7 @@ def do_flash(root: Path, arg: str, actor: Path | None = None) -> str:
 
 
 def do_off(root: Path, actor: Path | None = None) -> str:
-    if flash_mode.disable(root):
+    if flash_mode.disable(state_dir(root)):
         _audit(root, "off", actor=actor)
         return "✅ LongRun FLASH 已关闭，恢复为严格模式（每次写入需要 /yes）。"
     return "ℹ️ 当前没有开启 flash 模式。"
@@ -517,7 +540,7 @@ def handle_session_start(payload: dict[str, Any]) -> int:
         return 0
     if state is None:
         return 0
-    left = flash_mode.remaining_seconds(root)
+    left = flash_mode.remaining_seconds(state_dir(root))
     flash = f"，flash 剩余 {left // 60} 分 {left % 60} 秒" if left else ""
     emit_context(
         f"LongRun：任务 {state.get('task_id')} {state.get('status')} / "

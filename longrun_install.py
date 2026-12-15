@@ -1,23 +1,20 @@
-"""把 LongRun 写门禁安装到 Claude Code（用户级）。
+"""把 LongRun 写门禁安装到各个 CLI（用户级），按 CLI 隔离状态。
 
-    agent-longrun hooks install            # 安装/更新
-    agent-longrun hooks uninstall          # 移除
-    agent-longrun hooks status             # 查看当前状态
+    agent-longrun hooks install                  # 安装 Claude Code
+    agent-longrun hooks install --cli codex      # 安装 Codex
+    agent-longrun hooks install --cli all        # 全部
+    agent-longrun hooks uninstall [--cli ...]
+    agent-longrun hooks status
 
-安装做三件事：
+**每个 CLI 一个 profile。** 状态目录：
 
-1. 在 `~/.claude/settings.json` 注册三个 hook（PreToolUse / UserPromptSubmit /
-   SessionStart），全部指向一个稳定的启动器。
-2. 生成 `~/.claude/commands/{yes,no,longrun-init,longrun-flash,longrun-off}.md`
-   —— 必须是**真实存在的 slash command**，否则 Claude Code 会把 `/yes`
-   当成未知命令，请求根本到不了 UserPromptSubmit hook。
-3. 把运行所需的模块复制到 `~/.local/share/longrun/`。
+    <项目>/.longrun/claude/state.json     Claude Code 的租约
+    <项目>/.longrun/codex/state.json      Codex 的租约
 
-为什么复制模块而不是直接引用仓库路径：仓库可能被移动或删除，而
-`settings.json` 里的路径是写死的。副本让门禁在仓库不在了之后依然能启动
-（虽然那时 LongRun 本身也缺了，门禁会 fail-closed —— 这正是期望行为）。
+不隔离的话，你在 Claude Code 里 `/yes` 会顺带把 Codex 解锁 —— 两个 Agent
+共享一把锁，等于谁都能替对方开门。
 
-卸载只删自己写进去的条目，不动用户其他配置。
+每个 CLI 的启动器各自设好 `LONGRUN_PROFILE`，hook 据此读写自己的状态。
 """
 
 from __future__ import annotations
@@ -29,10 +26,10 @@ import shutil
 import sys
 from pathlib import Path
 
-HOOK_MARKER = "share/longrun/hook"
 SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 COMMANDS_DIR = Path.home() / ".claude" / "commands"
 STATE_DIR = Path.home() / ".local" / "share" / "longrun"
+CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
 
 # 运行时需要的模块：hook、它的依赖，以及授权动作要用到的 LongRun 本体。
 MODULES = (
@@ -45,8 +42,13 @@ MODULES = (
     "memory_client.py",
 )
 
+# CLI → profile 名。profile 只允许 [A-Za-z0-9_.-]，见 state_machine._PROFILE_RE。
+CLI_PROFILES: dict[str, str] = {
+    "claude": "claude",
+    "codex": "codex",
+}
+
 COMMANDS: dict[str, tuple[str, str, str]] = {
-    # name: (description, 标题行, 正文说明)
     "yes": (
         "LongRun 授权本轮写入（最高权限）",
         "/yes [-r <项目>] [原因]",
@@ -58,8 +60,7 @@ COMMANDS: dict[str, tuple[str, str, str]] = {
     "no": (
         "LongRun 收回写权限",
         "/no [-r <项目>]",
-        "收回当前项目的写权限，回到只读。\n\n"
-        "只影响租约，不影响 flash 模式。",
+        "收回当前项目的写权限，回到只读。\n\n只影响租约，不影响 flash 模式。",
     ),
     "longrun-init": (
         "在当前项目初始化 LongRun（.longrun 状态机），只读启动",
@@ -98,39 +99,52 @@ def package_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def launcher_path() -> Path:
-    return STATE_DIR / ("hook.cmd" if os.name == "nt" else "hook.sh")
+def launcher_path(cli: str) -> Path:
+    state = STATE_DIR / cli
+    return state / ("hook.cmd" if os.name == "nt" else "hook.sh")
 
 
-def write_runtime() -> Path:
-    """把 hook 及其依赖复制到稳定位置，并生成启动器。"""
+def write_runtime() -> None:
+    """运行时模块放一份共享副本；启动器每个 CLI 一份，各自带 profile。"""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     for name in MODULES:
         src = package_dir() / name
         if src.is_file():
             shutil.copy2(src, STATE_DIR / name)
 
-    launcher = launcher_path()
+
+def write_launcher(cli: str) -> Path:
+    profile = CLI_PROFILES[cli]
+    launcher = launcher_path(cli)
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+
     if os.name == "nt":
         content = (
             "@echo off\r\n"
             "setlocal\r\n"
             f'set "PY={sys.executable}"\r\n'
             'if not exist "%PY%" set "PY=python"\r\n'
-            'set "PYTHONPATH=%~dp0"\r\n'
-            f'"%PY%" "%~dp0longrun_hook.py" %*\r\n'
+            f'set "LONGRUN_PROFILE={profile}"\r\n'
+            f'set "PYTHONPATH={STATE_DIR}"\r\n'
+            f'"%PY%" "{STATE_DIR / "longrun_hook.py"}" %*\r\n'
             "exit /b %ERRORLEVEL%\r\n"
         )
     else:
         content = (
             "#!/bin/sh\n"
-            'here=$(dirname "$0")\n'
-            f'PYTHONPATH="$here" exec "{sys.executable}" "$here/longrun_hook.py" "$@"\n'
+            f'export LONGRUN_PROFILE="{profile}"\n'
+            f'export PYTHONPATH="{STATE_DIR}"\n'
+            f'exec "{sys.executable}" "{STATE_DIR / "longrun_hook.py"}" "$@"\n'
         )
     launcher.write_text(content, encoding="utf-8", newline="")
     if os.name != "nt":
         launcher.chmod(0o755)
     return launcher
+
+
+# ---------------------------------------------------------------------------
+# Claude Code
+# ---------------------------------------------------------------------------
 
 
 def load_settings() -> dict:
@@ -147,8 +161,8 @@ def save_settings(data: dict) -> None:
     )
 
 
-def _is_ours(entry: dict) -> bool:
-    return HOOK_MARKER in json.dumps(entry, ensure_ascii=False)
+def _is_ours(entry: dict, marker: str) -> bool:
+    return marker in json.dumps(entry, ensure_ascii=False)
 
 
 def _hook_entry(command: str, matcher: str | None = None) -> dict:
@@ -178,9 +192,10 @@ def _command_body(name: str, launcher: Path) -> str:
     )
 
 
-def install() -> int:
-    launcher = write_runtime()
+def install_claude() -> int:
+    launcher = write_launcher("claude")
     cmd = str(launcher).replace("\\", "/")
+    marker = f"share/longrun/{CLI_PROFILES['claude']}/hook"
 
     data = load_settings()
     hooks = data.setdefault("hooks", {})
@@ -191,75 +206,174 @@ def install() -> int:
     }
     for event, entry in entries.items():
         bucket = hooks.setdefault(event, [])
-        bucket[:] = [e for e in bucket if not _is_ours(e)]
+        bucket[:] = [e for e in bucket if not _is_ours(e, marker)]
         bucket.append(entry)
     save_settings(data)
-    print(f"✅ 已注册 hook：{cmd}")
+    print(f"✅ Claude Code 门禁：{cmd}")
 
     COMMANDS_DIR.mkdir(parents=True, exist_ok=True)
     for name in COMMANDS:
         (COMMANDS_DIR / f"{name}.md").write_text(
             _command_body(name, launcher), encoding="utf-8"
         )
-        print(f"✅ 已生成 /{name}")
-
-    print("\n下一步：在任意项目里发送 /longrun-init 初始化，再 /yes 授权写入。")
+    print(f"✅ 已生成 {len(COMMANDS)} 个 slash command")
     return 0
 
 
-def uninstall() -> int:
-    if SETTINGS_PATH.is_file():
-        data = load_settings()
-        hooks = data.get("hooks", {})
-        removed = 0
-        for event in list(hooks):
-            before = len(hooks[event])
-            hooks[event] = [e for e in hooks[event] if not _is_ours(e)]
-            removed += before - len(hooks[event])
-            if not hooks[event]:
-                del hooks[event]
-        save_settings(data)
-        print(f"✅ 已移除 {removed} 个 hook 条目")
+# ---------------------------------------------------------------------------
+# Codex
+# ----------------------------------------------------------------------------
 
-    for name in COMMANDS:
-        path = COMMANDS_DIR / f"{name}.md"
-        if path.is_file():
-            path.unlink()
-            print(f"✅ 已移除 /{name}")
 
-    if STATE_DIR.is_dir():
-        shutil.rmtree(STATE_DIR, ignore_errors=True)
-        print(f"✅ 已清理 {STATE_DIR}")
+def install_codex() -> int:
+    launcher = write_launcher("codex")
+    cmd = str(launcher).replace("\\", "/")
+
+    if not CODEX_CONFIG.is_file():
+        print(f"⚠️ 未找到 {CODEX_CONFIG}，跳过 Codex（先运行一次 codex 生成配置）")
+        return 0
+
+    text = CODEX_CONFIG.read_text(encoding="utf-8")
+    marker = f"share/longrun/{CLI_PROFILES['codex']}/hook"
+
+    # 移除旧的 LongRun PreToolUse 块（包括老版本的 longrun-codex 路径）
+    lines = text.splitlines()
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.strip() == "[[hooks.PreToolUse]]":
+            block_start = i
+            j = i + 1
+            block: list[str] = [line]
+            while j < len(lines) and not lines[j].startswith("[["):
+                block.append(lines[j])
+                j += 1
+            joined = "\n".join(block)
+            if "longrun" in joined.lower() or "gate_hook" in joined:
+                i = j
+                continue
+        kept.append(line)
+        i += 1
+
+    text = "\n".join(kept).rstrip() + "\n"
+
+    block = (
+        "\n[[hooks.PreToolUse]]\n"
+        "matcher = '.*'\n\n"
+        "[[hooks.PreToolUse.hooks]]\n"
+        "type = 'command'\n"
+        "# 无空格可执行路径：Codex 不经 shell 拉起命令，带空格会启动失败，\n"
+        "# 而启动失败被当作放行。\n"
+        f"command = '{cmd}'\n"
+        "timeout = 30\n"
+    )
+    text += block
+
+    # hook 授信：key 形如 <config>:pre_tool_use:<i>:0，hash 由 Codex 计算。
+    # 这里只提示，不猜 hash —— 猜错会让 hook 处于 modified 状态被跳过。
+    text += (
+        "\n# ⚠️ 装好后运行 `codex app-server` → hooks/list 取 currentHash，\n"
+        "# 在 [hooks.state.\"<key>\"] 里填 trusted_hash / trusted_content_hash。\n"
+        "# 未授信的 hook 会被 Codex 静默跳过（fail-open）。\n"
+    )
+
+    CODEX_CONFIG.write_text(text, encoding="utf-8")
+    print(f"✅ Codex 门禁已写入 {CODEX_CONFIG}")
+    print("⚠️ 还需手动授信：见文件末尾注释。未授信时 hook 会被静默跳过。")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+
+def install(cli: str = "claude") -> int:
+    _utf8()
+    write_runtime()
+    targets = list(CLI_PROFILES) if cli == "all" else [cli]
+    rc = 0
+    for target in targets:
+        if target == "claude":
+            rc |= install_claude()
+        elif target == "codex":
+            rc |= install_codex()
+        else:
+            print(f"❌ 不支持的 CLI：{target}", file=sys.stderr)
+            rc = 2
+    if rc == 0:
+        print("\n下一步：在项目里发送 /longrun-init（Claude Code），再 /yes 授权写入。")
+    return rc
+
+
+def uninstall(cli: str = "all") -> int:
+    _utf8()
+    targets = list(CLI_PROFILES) if cli == "all" else [cli]
+    for target in targets:
+        if target == "claude" and SETTINGS_PATH.is_file():
+            marker = f"share/longrun/{CLI_PROFILES['claude']}/hook"
+            data = load_settings()
+            hooks = data.get("hooks", {})
+            for event in list(hooks):
+                hooks[event] = [e for e in hooks[event] if not _is_ours(e, marker)]
+                if not hooks[event]:
+                    del hooks[event]
+            save_settings(data)
+            for name in COMMANDS:
+                path = COMMANDS_DIR / f"{name}.md"
+                if path.is_file():
+                    path.unlink()
+            print("✅ 已移除 Claude Code 门禁")
+        elif target == "codex" and CODEX_CONFIG.is_file():
+            print("ℹ️ Codex：请手动删除 config.toml 中的 LongRun PreToolUse 块")
+        state = STATE_DIR / CLI_PROFILES.get(target, target)
+        if state.is_dir():
+            shutil.rmtree(state, ignore_errors=True)
     return 0
 
 
 def status() -> int:
+    _utf8()
     print(f"仓库：{package_dir()}")
-    print(f"运行时：{STATE_DIR} {'✓' if STATE_DIR.is_dir() else '✗'}")
+    print(f"运行时：{STATE_DIR}")
     for name in MODULES:
         ok = (STATE_DIR / name).is_file()
         print(f"  {name}: {'✓' if ok else '✗'}")
 
-    data = load_settings()
-    hooks = data.get("hooks", {})
-    for event in ("PreToolUse", "UserPromptSubmit", "SessionStart"):
-        mine = [e for e in hooks.get(event, []) if _is_ours(e)]
-        print(f"  {event}: {'已注册' if mine else '未注册'}")
-
-    installed = [n for n in COMMANDS if (COMMANDS_DIR / f"{n}.md").is_file()]
-    print(f"命令：{', '.join('/' + n for n in installed) if installed else '无'}")
+    for cli in CLI_PROFILES:
+        launcher = launcher_path(cli)
+        print(f"{cli}: 启动器 {'✓' if launcher.is_file() else '✗'}", end="")
+        if cli == "claude":
+            data = load_settings()
+            marker = f"share/longrun/{CLI_PROFILES[cli]}/hook"
+            mine = [
+                ev for ev in ("PreToolUse", "UserPromptSubmit", "SessionStart")
+                if any(_is_ours(e, marker) for e in data.get("hooks", {}).get(ev, []))
+            ]
+            print(f"  hook: {len(mine)}/3", end="")
+        else:
+            if CODEX_CONFIG.is_file():
+                has = "share/longrun/codex/hook" in CODEX_CONFIG.read_text(encoding="utf-8")
+                print(f"  hook: {'✓' if has else '✗'}", end="")
+        print(f"  profile: {CLI_PROFILES[cli]}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    _utf8()
     parser = argparse.ArgumentParser(prog="agent-longrun hooks")
     parser.add_argument("action", choices=("install", "uninstall", "status"))
+    parser.add_argument(
+        "--cli",
+        choices=("claude", "codex", "all"),
+        default="claude",
+        help="目标 CLI，默认 claude",
+    )
     args = parser.parse_args(argv)
     if args.action == "install":
-        return install()
+        return install(args.cli)
     if args.action == "uninstall":
-        return uninstall()
+        return uninstall(args.cli)
     return status()
 
 

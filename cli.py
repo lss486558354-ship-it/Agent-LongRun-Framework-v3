@@ -108,6 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("install", "uninstall", "status"),
         help="install: 注册 hook 与 slash command；status: 查看当前状态",
     )
+    hooks.add_argument(
+        "--cli",
+        choices=("claude", "codex", "all"),
+        default="claude",
+        help="目标 CLI，默认 claude；all 表示全部",
+    )
     return parser
 
 
@@ -116,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "hooks":
         import longrun_install
 
-        return longrun_install.main([args.action])
+        return longrun_install.main([args.action, "--cli", args.cli])
     if args.command in (None, "demo"):
         try:
             return run_demo()

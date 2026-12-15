@@ -22,11 +22,17 @@ DEFAULT_MINUTES = 15
 MAX_MINUTES = 480
 
 
-def flash_path(root: Path) -> Path:
-    return root / ".longrun" / "flash"
+def flash_path(state_dir: Path) -> Path:
+    """状态目录下的 flash 文件。
+
+    调用方传入的是**状态目录**（`<root>/.longrun` 或
+    `<root>/.longrun/<profile>`），不是项目根 —— 不同 CLI 的 flash
+    各自独立，互不覆盖。
+    """
+    return state_dir / "flash"
 
 
-def enable(root: Path, minutes: int = DEFAULT_MINUTES, reason: str = "") -> dict:
+def enable(state_dir: Path, minutes: int = DEFAULT_MINUTES, reason: str = "") -> dict:
     minutes = max(1, min(MAX_MINUTES, int(minutes)))
     now = time.time()
     data = {
@@ -35,23 +41,23 @@ def enable(root: Path, minutes: int = DEFAULT_MINUTES, reason: str = "") -> dict
         "minutes": minutes,
         "reason": reason,
     }
-    path = flash_path(root)
+    path = flash_path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data
 
 
-def disable(root: Path) -> bool:
-    path = flash_path(root)
+def disable(state_dir: Path) -> bool:
+    path = flash_path(state_dir)
     if path.is_file():
         path.unlink()
         return True
     return False
 
 
-def read(root: Path) -> dict | None:
+def read(state_dir: Path) -> dict | None:
     """返回有效的 flash 状态；过期或不存在返回 None（并顺手清理过期文件）。"""
-    path = flash_path(root)
+    path = flash_path(state_dir)
     if not path.is_file():
         return None
     try:
@@ -70,16 +76,16 @@ def read(root: Path) -> dict | None:
     return data
 
 
-def remaining_seconds(root: Path) -> int:
-    data = read(root)
+def remaining_seconds(state_dir: Path) -> int:
+    data = read(state_dir)
     if data is None:
         return 0
     return max(0, int(data["expires_at"] - time.time()))
 
 
-def describe(root: Path) -> str:
-    data = read(root)
+def describe(state_dir: Path) -> str:
+    data = read(state_dir)
     if data is None:
         return "flash：未开启"
-    left = remaining_seconds(root)
+    left = remaining_seconds(state_dir)
     return f"flash：剩余 {left // 60} 分 {left % 60} 秒（共 {data.get('minutes')} 分钟）"
