@@ -276,21 +276,24 @@ def install_codex() -> int:
     text = CODEX_CONFIG.read_text(encoding="utf-8")
     marker = f"share/longrun/{CLI_PROFILES['codex']}/hook"
 
-    # 移除旧的 LongRun PreToolUse 块（包括老版本的 longrun-codex 路径）
+    # 移除**所有** LongRun 相关的表：PreToolUse 块与 hooks.state 授信表。
+    # 块边界必须认 `[`（普通表）而不只是 `[[`（数组表）—— 否则
+    # `[hooks.state."..."]` 会被当成上一个块的续行一起吃进去，清理失效，
+    # 每次重装就多叠一份，最后 hooks/list 里全是悬空条目。
     lines = text.splitlines()
     kept: list[str] = []
     i = 0
     while i < len(lines):
         line = lines[i]
-        if line.strip() == "[[hooks.PreToolUse]]":
-            block_start = i
+        stripped = line.lstrip()
+        if stripped.startswith("["):
             j = i + 1
-            block: list[str] = [line]
-            while j < len(lines) and not lines[j].startswith("[["):
+            block = [line]
+            while j < len(lines) and not lines[j].lstrip().startswith("["):
                 block.append(lines[j])
                 j += 1
-            joined = "\n".join(block)
-            if "longrun" in joined.lower() or "gate_hook" in joined:
+            joined = "\n".join(block).lower()
+            if "longrun" in joined or "gate_hook" in joined:
                 i = j
                 continue
         kept.append(line)
