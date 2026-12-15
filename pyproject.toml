@@ -52,6 +52,7 @@ py-modules = [
     "audit_log",
     "danger_ops",
     "flash_mode",
+    "readonly_fs_mcp",
 ]
 
 [tool.pytest.ini_options]

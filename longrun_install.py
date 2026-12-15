@@ -40,6 +40,7 @@ MODULES = (
     "workflow_manager.py",
     "state_machine.py",
     "memory_client.py",
+    "readonly_fs_mcp.py",
 )
 
 # CLI → profile 名。profile 只允许 [A-Za-z0-9_.-]，见 state_machine._PROFILE_RE。
