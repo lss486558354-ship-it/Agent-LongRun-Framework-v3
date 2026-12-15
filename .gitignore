@@ -49,3 +49,4 @@ ACCOUNTS.local.md
 .DS_Store
 Thumbs.db
 desktop.ini
+.pytest_tmp/

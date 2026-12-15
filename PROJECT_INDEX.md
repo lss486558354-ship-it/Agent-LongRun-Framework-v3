@@ -1,6 +1,6 @@
 # PROJECT_INDEX
 
-> 最后更新：2026-11-19（v0.4 演示资产与 README 主视觉刷新）
+> 最后更新：2026-12-07（v0.5.0 发布准备）
 > 维护规则：每次代码修改后追加「修改历史」，并刷新此处。
 
 ## 1. 项目基本信息
@@ -8,7 +8,7 @@
 | 项 | 内容 |
 |----|------|
 | 名称 | Agent-LongRun-Framework |
-| 版本 | 0.4.1 |
+| 版本 | 0.5.0 |
 | 定位 | 把 Agent 执行状态机与项目级 MCP 记忆路由耦合的长任务工作流；单轮写租约 + state CAS 断点提交协议 |
 | 语言 | Python 3.10+（开发环境 3.12.0） |
 | 依赖 | `mcp>=2.0,<3.0`；开发依赖 pytest、ruff |
@@ -325,6 +325,13 @@ env = PYTHONIOENCODING=utf-8, PYTHONUTF8=1
 - `README.zh-CN.md` 补充 state 唯一提交点 / journal，演示说明同步
 - `cli.py` demo 在断点后输出 `commit_seq` / `checkpoint_key` /
   `archive_pending` / journal 状态，便于直接观察 v4 提交结果
+
+### 2026-12-07 · v0.5.0 发布准备
+
+- 版本号提升为 `0.5.0`，与 `agent-memory-router 0.3.0` 配套发布
+- 断点提交协议、恢复顺序、journal 语义、state schema 与公开 API 保持
+  v0.4.1 不变；现有 v0.4 state / journal 无需迁移
+- 新增 `RELEASE_NOTES_v0.5.0.md`，同步 `CHANGELOG.md` 与版本号
 
 ## 8. 技术债务
 

@@ -4,6 +4,55 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- **Claude Code write gate.** `agent-longrun hooks install` registers a
+  `PreToolUse` hook that enforces the single-turn write lease on
+  `Write` / `Edit` / `MultiEdit` / `NotebookEdit` / `Bash`. A project with no
+  `enable_writes()` for the current turn cannot be modified.
+- **Slash commands.** `/longrun-init`, `/yes`, `/no`, `/longrun-flash`,
+  `/longrun-off` are generated into `~/.claude/commands/`. They must exist as
+  real commands: Claude Code resolves `/name` before the prompt reaches
+  `UserPromptSubmit`, so an unknown command never reaches the hook.
+- **Cross-project authorization.** `/yes -r "<path>" [reason]` authorizes
+  another project. Both the target project and
+  `~/.local/share/longrun/audit.jsonl` record who authorized what and why.
+- **Flash mode.** `/longrun-flash [minutes] [reason]` opens continuous writes
+  for a bounded window (default 15 minutes, auto-expiry). Destructive
+  operations (`git push`, recursive delete, registry, disk) stay blocked;
+  only `/yes` — the highest level — releases them.
+- **Bidirectional audit trail.** Every authorization, revocation, write and
+  denial appends one JSON line to `<project>/.longrun/audit.jsonl` and to the
+  global log. Records carry `actor`, `target`, `action`, `reason`, `tool`,
+  `paths`, `turn`.
+- **Config-change detection.** If `~/.claude/settings.json` changes after the
+  session started, the hook warns that the session may still apply the old
+  rules. It does not block — a timing artifact should not interrupt work.
+
+### Changed
+
+- Version bumped to `0.5.0` for the release coordinated with
+  `agent-memory-router 0.3.0`.
+- Documentation and `PROJECT_INDEX.md` updated for the new version.
+
+### Known Limitations
+
+- The gate lives in `~/.claude/settings.json`, which Claude Code reads at
+  session start. A session started before `hooks install` is not governed by
+  it; restart the session after installing.
+- `/yes` and `/no` act on the session's working directory unless `-r` is
+  given.
+
+### Compatibility
+
+- Existing v0.4 state files and journals load unchanged; no migration required.
+- Compatible with `agent-memory-router 0.3.0` (relative raw paths and
+  `--project_path auto`).
+- No change to the checkpoint protocol, recovery order, journal semantics,
+  state schema, or the public `LongRunAgent` API.
+
 ## [0.4.1] - 2026-11-18
 
 ### Fixed

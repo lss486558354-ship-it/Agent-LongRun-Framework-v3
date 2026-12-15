@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-longrun-framework"
-version = "0.4.1"
+version = "0.5.0"
 description = "Runtime contracts for long-running LLM agents: state machine, single-turn write lease, and project-scoped memory."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -42,7 +42,17 @@ Homepage = "https://github.com/lss486558354-ship-it/Agent-LongRun-Framework-v3"
 Source = "https://github.com/lss486558354-ship-it/Agent-LongRun-Framework-v3"
 
 [tool.setuptools]
-py-modules = ["cli", "state_machine", "memory_client", "workflow_manager"]
+py-modules = [
+    "cli",
+    "state_machine",
+    "memory_client",
+    "workflow_manager",
+    "longrun_hook",
+    "longrun_install",
+    "audit_log",
+    "danger_ops",
+    "flash_mode",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -51,7 +61,17 @@ addopts = "-q"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-exclude = [".longrun", ".venv", "build", "dist", "agent-memory-router-v2"]
+exclude = [
+    ".longrun",
+    ".venv",
+    "build",
+    "dist",
+    "agent-memory-router-v2",
+    ".backups",
+    ".agent-workflow-backups",
+    ".pytest_cache",
+    "__pycache__",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

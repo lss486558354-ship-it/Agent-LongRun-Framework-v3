@@ -98,11 +98,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("demo", help="run a self-contained checkpoint/resume demo")
+
+    hooks = sub.add_parser(
+        "hooks",
+        help="install / uninstall / inspect the Claude Code write gate",
+    )
+    hooks.add_argument(
+        "action",
+        choices=("install", "uninstall", "status"),
+        help="install: 注册 hook 与 slash command；status: 查看当前状态",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "hooks":
+        import longrun_install
+
+        return longrun_install.main([args.action])
     if args.command in (None, "demo"):
         try:
             return run_demo()

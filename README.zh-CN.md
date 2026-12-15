@@ -340,6 +340,57 @@ agent-projects init
 - `interrupted-task-recovery`：读记忆 → 校验状态机 → 按需读原文 → 恢复执行
 - `phase-completion-archive`：阶段完成 → state CAS → 归档 → 清理 pending → 汇报
 
+## 强制写门禁（Claude Code）
+
+上面那些是**规则**。规则可以被忽略。要把单轮写租约变成真正的拦截，装一次门禁：
+
+```bash
+pip install -e .
+agent-longrun hooks install
+```
+
+它做三件事：
+
+1. 在 `~/.claude/settings.json` 注册 `PreToolUse` / `UserPromptSubmit` /
+   `SessionStart` 三个 hook，全部指向 `~/.local/share/longrun/hook.cmd`
+2. 把运行时模块复制到 `~/.local/share/longrun/`（仓库移动或删除后仍能工作）
+3. 生成 `~/.claude/commands/` 下的五个 slash command
+
+之后在任意项目里：
+
+```text
+/longrun-init              初始化（只读）
+/yes                       授权本轮写入
+/no                        收回
+/longrun-flash 30 改稿      30 分钟内连续可写
+/longrun-off               关闭 flash
+/yes -r "D:/other" 原因     授权外部项目（双方留痕）
+```
+
+**必须做成真实的 slash command**：Claude Code 会先解析 `/name`，未知命令
+根本到不了 `UserPromptSubmit` hook。
+
+### 三级授权
+
+```text
+/yes        单轮租约 —— 最高权限，连 git push / rm -rf 也放行
+   ↓
+flash       限时连续可写，危险操作仍禁止
+   ↓
+只读        全部拒绝
+```
+
+### 失败策略
+
+门禁 **fail-closed**：状态文件读不到、hook 自身抛异常，一律拒绝写入。
+出错就放行的门禁不算门禁。
+
+### 已知限制
+
+- 「危险操作」是特征匹配，不是 shell 解析器。它是下限，不是证明。
+- hook 配置在会话启动时加载。安装前已开的会话不受管，需要重启。
+- 不带 `-r` 时 `/yes` 只作用于当前工作目录。
+
 ## 设计要点
 
 **为什么状态和记忆都绑定项目根？**

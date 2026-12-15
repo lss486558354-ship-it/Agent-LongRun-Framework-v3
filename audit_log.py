@@ -1,0 +1,121 @@
+"""双向留痕：记录跨项目授权和写入。
+
+两处日志，缺一不可：
+
+    目标项目/<root>/.longrun/audit.jsonl     谁从这里授权、谁写了什么
+    全局 ~/.local/share/longrun/audit.jsonl  本会话对所有项目的动作
+
+为什么两边都写：目标项目换了机器/换了 Agent，仍能查到"这个文件是谁改的"；
+全局日志让发起方在会话结束后复盘"我这轮碰了哪些项目"。
+
+格式：每行一个 JSON 对象，追加写，不重写。字段：
+
+    ts         ISO 8601 本地时间
+    actor      发起方项目根（跨项目授权时 != target）
+    target     被授权的项目根
+    action     yes / no / flash / off / init / write / deny
+    reason     授权原因或拒绝理由
+    tool       写操作对应的工具名（仅 write/deny）
+    paths      涉及的文件（仅 write/deny，尽力提取）
+    turn       授权时的租约轮次
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+GLOBAL_LOG = Path.home() / ".local" / "share" / "longrun" / "audit.jsonl"
+MAX_LINE_BYTES = 4000
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _write(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False)
+    if len(line.encode("utf-8")) > MAX_LINE_BYTES:
+        record = {**record, "paths": (record.get("paths") or [])[:20], "truncated": True}
+        line = json.dumps(record, ensure_ascii=False)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except (OSError, AttributeError):
+            pass
+
+
+def record(
+    *,
+    target: Path,
+    actor: Path | None = None,
+    action: str,
+    reason: str = "",
+    tool: str = "",
+    paths: list[str] | None = None,
+    turn: int | None = None,
+    global_only: bool = False,
+) -> None:
+    """写一条审计记录。调用方不应让它抛异常影响主流程。"""
+    actor_path = (actor or target).resolve()
+    target_path = target.resolve()
+    entry: dict[str, Any] = {
+        "ts": _now(),
+        "actor": str(actor_path),
+        "target": str(target_path),
+        "action": action,
+    }
+    if reason:
+        entry["reason"] = reason
+    if tool:
+        entry["tool"] = tool
+    if paths:
+        entry["paths"] = list(paths)
+    if turn is not None:
+        entry["turn"] = turn
+
+    try:
+        _write(GLOBAL_LOG, entry)
+    except OSError:
+        pass
+    if not global_only:
+        try:
+            _write(target_path / ".longrun" / "audit.jsonl", entry)
+        except OSError:
+            pass
+
+
+def recent(target: Path, limit: int = 20) -> list[dict[str, Any]]:
+    """读取目标项目最近的审计记录（用于状态展示）。"""
+    path = target / ".longrun" / "audit.jsonl"
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for line in lines[-limit:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def extract_paths(tool: str, tool_input: dict[str, Any]) -> list[str]:
+    """从工具输入里提取可能被改动的路径，用于留痕与展示。"""
+    if tool == "Bash":
+        cmd = str(tool_input.get("command") or "")
+        return [f"<shell> {cmd[:200]}"] if cmd else []
+    for key in ("file_path", "notebook_path", "path"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return [value.strip()]
+    return []
