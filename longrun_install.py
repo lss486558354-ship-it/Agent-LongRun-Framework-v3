@@ -68,6 +68,7 @@ MODULES = (
     "state_machine.py",
     "memory_client.py",
     "readonly_fs_mcp.py",
+    "tts.py",
 )
 
 # CLI → profile 名。profile 只允许 [A-Za-z0-9_.-]，见 state_machine._PROFILE_RE。
@@ -125,6 +126,15 @@ def _utf8() -> None:
 
 def package_dir() -> Path:
     return Path(__file__).resolve().parent
+
+
+def hook_marker(cli: str) -> str:
+    """识别「我们的」hook 条目。
+
+    用启动器的实际路径做标记，而不是写死 `share/longrun` —— 运行时目录
+    可能被 LONGRUN_HOME 改到别处，写死会让 status 认不出自己装的条目。
+    """
+    return str(launcher_path(cli)).replace("\\", "/")
 
 
 def launcher_path(cli: str) -> Path:
@@ -192,8 +202,13 @@ def save_settings(data: dict) -> None:
 # 任何指向 LongRun 运行时的 hook 都算我们的。用宽匹配而不是精确 marker：
 # 旧版本装过的条目（不同路径布局）必须能被清掉，否则会和新条目并存，
 # 其中一个指向已经不存在的文件，每次调用都 Exit 127。
-_OUR_MARKERS = ("longrun/hook", "longrun\hook", "longrun/claude/hook",
-                "longrun\claude\hook", "longrun-init.cmd")
+_OUR_MARKERS = (
+    "longrun/hook",
+    "longrun\\hook",
+    "longrun/claude/hook",
+    "longrun\\claude\\hook",
+    "longrun-init.cmd",
+)
 
 
 def _is_ours(entry: dict, marker: str = "") -> bool:
@@ -235,13 +250,15 @@ def _command_body(name: str, launcher: Path) -> str:
 def install_claude() -> int:
     launcher = write_launcher("claude")
     cmd = str(launcher).replace("\\", "/")
-    marker = f"share/longrun/{CLI_PROFILES['claude']}/hook"
+    marker = hook_marker("claude")
 
     data = load_settings()
     hooks = data.setdefault("hooks", {})
     entries = {
         "PreToolUse": _hook_entry(cmd, "Write|Edit|MultiEdit|NotebookEdit|Bash"),
         "UserPromptSubmit": _hook_entry(cmd),
+        # Stop 负责结束播报：「<项目名> 完成任务」。
+        "Stop": _hook_entry(cmd),
         "SessionStart": _hook_entry(cmd),
     }
     for event, entry in entries.items():
@@ -274,7 +291,7 @@ def install_codex() -> int:
         return 0
 
     text = CODEX_CONFIG.read_text(encoding="utf-8")
-    marker = f"share/longrun/{CLI_PROFILES['codex']}/hook"
+    marker = hook_marker("codex")
 
     # 移除**所有** LongRun 相关的表：PreToolUse 块与 hooks.state 授信表。
     # 块边界必须认 `[`（普通表）而不只是 `[[`（数组表）—— 否则
@@ -355,7 +372,7 @@ def uninstall(cli: str = "all") -> int:
     targets = list(CLI_PROFILES) if cli == "all" else [cli]
     for target in targets:
         if target == "claude" and SETTINGS_PATH.is_file():
-            marker = f"share/longrun/{CLI_PROFILES['claude']}/hook"
+            marker = hook_marker("claude")
             data = load_settings()
             hooks = data.get("hooks", {})
             for event in list(hooks):
@@ -389,15 +406,15 @@ def status() -> int:
         print(f"{cli}: 启动器 {'✓' if launcher.is_file() else '✗'}", end="")
         if cli == "claude":
             data = load_settings()
-            marker = f"share/longrun/{CLI_PROFILES[cli]}/hook"
+            marker = hook_marker("claude")
             mine = [
-                ev for ev in ("PreToolUse", "UserPromptSubmit", "SessionStart")
+                ev for ev in ("PreToolUse", "UserPromptSubmit", "Stop", "SessionStart")
                 if any(_is_ours(e, marker) for e in data.get("hooks", {}).get(ev, []))
             ]
-            print(f"  hook: {len(mine)}/3", end="")
+            print(f"  hook: {len(mine)}/4", end="")
         else:
             if CODEX_CONFIG.is_file():
-                has = "share/longrun/codex/hook" in CODEX_CONFIG.read_text(encoding="utf-8")
+                has = hook_marker("codex") in CODEX_CONFIG.read_text(encoding="utf-8").replace(chr(92), "/")
                 print(f"  hook: {'✓' if has else '✗'}", end="")
         print(f"  profile: {CLI_PROFILES[cli]}")
     return 0

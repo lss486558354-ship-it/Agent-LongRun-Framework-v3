@@ -33,6 +33,14 @@ import audit_log
 import danger_ops
 import flash_mode
 
+try:
+    import tts  # noqa: F401
+
+    _HAS_TTS = True
+except Exception:  # noqa: BLE001 - 缺依赖时静默降级
+    tts = None  # type: ignore
+    _HAS_TTS = False
+
 WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"})
 
 DEFAULT_FLASH_MINUTES = flash_mode.DEFAULT_MINUTES
@@ -329,6 +337,16 @@ def do_begin_turn(root: Path, actor: Path | None = None) -> str:
     return ""
 
 
+def _say(fn_name: str, *args) -> None:
+    """播报关键时刻。任何失败都吞掉 —— TTS 不能影响门禁判定。"""
+    if not _HAS_TTS:
+        return
+    try:
+        getattr(tts, fn_name)(*args)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def do_init(root: Path, actor: Path | None = None) -> str:
     agent = _agent(root)
     state = agent.status()
@@ -512,6 +530,118 @@ def _cross_note(target: Path, actor: Path) -> str:
     return f"\n（跨项目：发起方 {actor}，目标 {target}，双方已写入 audit.jsonl）"
 
 
+
+def do_tts(root: Path, head: str, arg: str) -> str:
+    """/tts-* 命令组。状态存 <状态目录>/tts.json，按 CLI profile 隔离。"""
+    if not _HAS_TTS:
+        return "❌ 语音模块不可用（缺少 edge-tts 依赖）。"
+
+    sdir = state_dir(root)
+    cfg = tts.load_config(sdir)
+
+    if head == "/tts-on":
+        cfg["enabled"] = True
+        tts.save_config(sdir, cfg)
+        return "✅ 语音播报已开启"
+    if head == "/tts-off":
+        cfg["enabled"] = False
+        tts.save_config(sdir, cfg)
+        return "✅ 语音播报已关闭"
+    if head == "/tts-test":
+        tts.say_test(sdir)
+        return "🔊 正在试听"
+    if head == "/tts-status":
+        voice = cfg.get("voice", "")
+        state = "开启" if cfg.get("enabled", True) else "关闭"
+        return (
+            f"语音播报：{state}\n"
+            f"音色：{voice}\n"
+            f"语速：{cfg.get('rate')}\n"
+            f"音调：{cfg.get('pitch')}"
+        )
+    if head == "/tts-voice":
+        name = arg.strip().lower()
+        if not name:
+            return "可用音色：" + ", ".join(tts.VOICES)
+        if name in tts.VOICES:
+            cfg["voice"] = tts.VOICES[name]
+        elif name.endswith("neural"):
+            cfg["voice"] = arg.strip()
+        else:
+            return f"未知音色 {name}。可用：" + ", ".join(tts.VOICES)
+        tts.save_config(sdir, cfg)
+        tts.speak("音色已切换", sdir)
+        return f"✅ 音色已切换到 {cfg['voice']}"
+    if head == "/tts-rate":
+        value = arg.strip() or "-5%"
+        if not value.endswith("%"):
+            value += "%"
+        if not value.startswith(("+", "-")):
+            value = "+" + value
+        cfg["rate"] = value
+        tts.save_config(sdir, cfg)
+        tts.speak("语速已调整", sdir)
+        return f"✅ 语速已设为 {value}"
+    if head == "/tts-pitch":
+        value = arg.strip() or "+0Hz"
+        if not value.lower().endswith("hz"):
+            value += "Hz"
+        if not value.startswith(("+", "-")):
+            value = "+" + value
+        cfg["pitch"] = value
+        tts.save_config(sdir, cfg)
+        return f"✅ 音调已设为 {value}"
+
+    return (
+        "用法：/tts-on | /tts-off | /tts-test | /tts-status\n"
+        "      /tts-voice <xiaoxiao|yunxi|yunyang|yunjian|xiaoyi>\n"
+        "      /tts-rate <-50%..+50%> | /tts-pitch <-20Hz..+20Hz>"
+    )
+
+
+def _say_received(root: Path) -> None:
+    """收到任务时播报能否写入。只报状态，不念用户输入。"""
+    if not _HAS_TTS:
+        return
+    try:
+        state = load_state(root)
+        flash_left = flash_mode.remaining_seconds(state_dir(root))
+        writable = False
+        turn = None
+        if state is not None:
+            turn = _turn_of(state)
+            writable = (
+                state.get("status") == "in_progress"
+                and state.get("access_mode") == "writable"
+                and state.get("write_lease_turn") == state.get("turn_index")
+            )
+        if flash_left > 0:
+            writable = True
+        tts.say_received(state_dir(root), writable, turn, flash_left)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def handle_stop(payload: dict[str, Any]) -> int:
+    """会话/本轮结束时播报摘要。"""
+    if not _HAS_TTS:
+        return 0
+    try:
+        root = project_root(payload)
+        state = load_state(root)
+        summary = ""
+        if state is not None:
+            desc = str(state.get("description") or "").strip()
+            next_step = str(state.get("next_step") or "").strip()
+            summary = next_step or desc
+            if len(summary) > 40:
+                summary = summary[:40] + "…"
+        tts.say_done(state_dir(root), summary)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
 def handle_user_prompt(payload: dict[str, Any]) -> int:
     prompt = str(payload.get("prompt") or "").strip()
     head, _, rest = prompt.partition(" ")
@@ -524,10 +654,16 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
     # `/yes` / `/no` / `/longrun-*` 是授权指令，不推进轮次。
     if not head.startswith("/"):
         do_begin_turn(actor)
+        _say_received(actor)
         return 0
-    if head not in ("/yes", "/no", "/longrun-init",
-                    "/longrun-flash", "/longrun-off"):
+    # 授权与配置类指令不推进轮次；其余一切（含未知的 /xxx）都当作普通消息。
+    command_words = (
+        "/yes", "/no", "/longrun-init", "/longrun-flash", "/longrun-off",
+    )
+    is_config = head.startswith("/tts-")
+    if head not in command_words and not is_config:
         do_begin_turn(actor)
+        _say_received(actor)
         return 0
 
     try:
@@ -556,6 +692,10 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
                 emit_context(f"❌ LongRun：目标项目不存在 {target}")
                 return 0
             emit_context(do_flash(target, reason, actor) + _cross_note(target, actor))
+
+        elif head.startswith("/tts"):
+            target, _ = parse_target(rest.strip(), actor)
+            emit_context(do_tts(target, head, rest.strip()) + _cross_note(target, actor))
 
         elif head == "/longrun-off":
             target, _ = parse_target(rest.strip(), actor)
@@ -600,6 +740,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_user_prompt(payload)
     if event == "SessionStart":
         return handle_session_start(payload)
+    if event == "Stop":
+        return handle_stop(payload)
     return 0
 
 

@@ -53,6 +53,7 @@ py-modules = [
     "danger_ops",
     "flash_mode",
     "readonly_fs_mcp",
+    "tts",
 ]
 
 [tool.pytest.ini_options]
