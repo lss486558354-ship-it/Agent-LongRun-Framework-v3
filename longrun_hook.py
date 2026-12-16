@@ -138,9 +138,41 @@ def gate_reason(
     root: Path,
     tool_input: dict[str, Any],
 ) -> str | None:
-    """返回拒绝理由；None 表示放行。优先级：单轮租约 > flash > 拒绝。"""
+    """返回拒绝理由；None 表示放行。优先级：单轮租约 > flash > 拒绝。
+
+    单轮租约（/yes）是最高权限：它连 flash 模式下被禁止的危险操作也放行。
+    所以危险操作判断必须在「是否持有有效租约」**之后** —— 先看租约，
+    租约有效就直接放行，没有租约才轮到 flash 的限制。
+    """
     flash = flash_mode.read(state_dir(root))
 
+    status = str((state or {}).get("status") or "")
+    access = str((state or {}).get("access_mode") or "")
+    turn = (state or {}).get("turn_index")
+    lease = (state or {}).get("write_lease_turn")
+    task_id = (state or {}).get("task_id", "?")
+    archive_pending = bool((state or {}).get("archive_pending"))
+
+    if archive_pending:
+        return (
+            f"LongRun 门禁：任务 {task_id} 有断点待归档（archive_pending=true）。"
+            f"「{tool}」被拒绝。先补档（resume / retry_pending_checkpoint）。"
+        )
+
+    leased = (
+        state is not None
+        and status == "in_progress"
+        and access == "writable"
+        and lease is not None
+        and turn is not None
+        and int(lease) == int(turn)
+    )
+
+    if leased:
+        return None
+
+    # flash 模式下，危险操作仍然禁止（需要 /yes 的单轮租约，而上面已经
+    # 确认没有有效租约）。
     if flash is not None and tool == "Bash":
         hit = danger_ops.detect(str(tool_input.get("command") or ""))
         if hit is not None:
@@ -151,9 +183,10 @@ def gate_reason(
                 f"{left // 60} 分 {left % 60} 秒。"
             )
 
+    if flash is not None:
+        return None
+
     if state is None:
-        if flash is not None:
-            return None
         where = state_dir(root).relative_to(root).as_posix()
         profile = current_profile() or "default"
         return (
@@ -161,30 +194,6 @@ def gate_reason(
             f"（{where}/state.json 不存在）。「{tool}」被拒绝。\n"
             "发送 /longrun-init 初始化，或 /longrun-flash 临时开放写入。"
         )
-
-    status = str(state.get("status") or "")
-    access = str(state.get("access_mode") or "")
-    turn = state.get("turn_index")
-    lease = state.get("write_lease_turn")
-    task_id = state.get("task_id", "?")
-
-    if state.get("archive_pending"):
-        return (
-            f"LongRun 门禁：任务 {task_id} 有断点待归档（archive_pending=true）。"
-            f"「{tool}」被拒绝。先补档（resume / retry_pending_checkpoint）。"
-        )
-
-    leased = (
-        status == "in_progress"
-        and access == "writable"
-        and lease is not None
-        and turn is not None
-        and int(lease) == int(turn)
-    )
-    if leased:
-        return None
-    if flash is not None:
-        return None
 
     if status != "in_progress":
         return (
