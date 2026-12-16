@@ -1,0 +1,12 @@
+{
+  "name": "agent-longrun-framework",
+  "description": "LongRun 长任务运行时：状态机、单轮写租约、写门禁 hook 与语音播报 skill",
+  "version": "0.5.0",
+  "author": {
+    "name": "lss486558354-ship-it"
+  },
+  "skills": [
+    "./skills/auto-dev-workflow",
+    "./skills/longrun-tts"
+  ]
+}

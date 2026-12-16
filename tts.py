@@ -73,8 +73,12 @@ def save_config(state_dir: Path, cfg: dict[str, Any]) -> None:
     )
 
 
-def _synthesize(text: str, cfg: dict[str, Any]) -> bytes | None:
-    """用 edge-tts 合成 mp3 字节。失败返回 None，绝不抛。"""
+def _synthesize(text: str, cfg: dict[str, Any], *, retries: int = 2) -> bytes | None:
+    """用 edge-tts 合成 mp3 字节。失败返回 None，绝不抛。
+
+    edge-tts 走 Microsoft 的在线服务，实测偶发连接被拒（3 次里挂 1 次）。
+    所以重试 1-2 次再放弃；总耗时约 2-4 秒，在 hook 超时范围内。
+    """
     try:
         import asyncio
 
@@ -95,10 +99,16 @@ def _synthesize(text: str, cfg: dict[str, Any]) -> bytes | None:
                 buf.extend(chunk["data"])
         return bytes(buf)
 
-    try:
-        return asyncio.run(run())
-    except Exception:  # noqa: BLE001 - 网络/服务异常一律吞掉
-        return None
+    for attempt in range(retries + 1):
+        try:
+            data = asyncio.run(run())
+            if data:
+                return data
+        except Exception:  # noqa: BLE001 - 网络/服务异常一律吞掉
+            pass
+        if attempt < retries:
+            time.sleep(0.6)
+    return None
 
 
 def _play(mp3: bytes, volume: float) -> None:
