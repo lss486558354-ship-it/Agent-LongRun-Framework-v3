@@ -107,6 +107,30 @@ two agents sharing one lock, each able to open the door for the other.
 Codex note: its hook must be manually trusted (`hooks/list` → `currentHash`).
 An untrusted hook is silently skipped, which is fail-open.
 
+## Added: voice announcements (longrun-tts)
+
+`UserPromptSubmit` and `Stop` announce task start and completion, and nothing
+else — no per-tool-call noise, no prompt echo, no turn number:
+
+    <project> 开始任务，本轮可写
+    <project> 开始任务，当前只读
+    <project> 开始任务，还剩 N 分钟可写
+    <project> 本轮任务结束
+
+Fixed phrases are pre-generated with edge-tts and shipped in
+`skills/longrun-tts/audio/` (5 phrases + `num_01..num_60`). The runtime only
+synthesizes variables — the project name (cached under `<state>/tts_cache/`)
+and the minutes number (read from `num_XX.mp3`). Anyone installing the repo
+gets working announcements without a TTS dependency and without network.
+
+When a local TTS engine is present — a `tts_local.py` exposing
+`synthesize(text, cfg) -> bytes` next to `tts.py` — it is tried first;
+edge-tts, the free cloud service, is the fallback. Synthesis and playback
+failures are swallowed: a broken TTS must never change a gate decision.
+
+Commands: `/tts-on` `/tts-off` `/tts-test` `/tts-status` `/tts-voice`
+`/tts-rate` `/tts-pitch`. Config lives at `<state>/tts.json`, per CLI profile.
+
 ## Changed
 
 - Version bumped to `0.5.0` for the release coordinated with

@@ -45,6 +45,27 @@ open the door for the other.
 - `agent-longrun hooks install --cli {claude,codex,all}` writes a launcher per
   CLI carrying its own `LONGRUN_PROFILE`.
 
+### Added: voice announcements (longrun-tts)
+
+`UserPromptSubmit` / `Stop` hooks announce task start and completion:
+
+    <project> 开始任务，本轮可写 / 当前只读 / 还剩 N 分钟可写
+    <project> 本轮任务结束
+
+- Fixed phrases are pre-generated (edge-tts) and shipped in
+  `skills/longrun-tts/audio/` (start_writable, start_readonly, done,
+  flash_prefix, flash_suffix, num_01..num_60). The runtime only synthesizes
+  variables: the project name (cached in `<state>/tts_cache/`) and the
+  minutes number (read from `num_XX.mp3`, no network).
+- Local TTS first: drop a `tts_local.py` exposing
+  `synthesize(text, cfg) -> bytes` next to `tts.py` (e.g. VoxCPM / Kokoro).
+  edge-tts is the fallback when no local engine exists; it retries twice
+  because the service intermittently refuses connections.
+- `/tts-on` `/tts-off` `/tts-test` `/tts-status` `/tts-voice` `/tts-rate`
+  `/tts-pitch`.
+- TTS never affects a gate decision; synthesis and playback failures are
+  swallowed.
+
 ### Changed
 
 - Version bumped to `0.5.0` for the release coordinated with

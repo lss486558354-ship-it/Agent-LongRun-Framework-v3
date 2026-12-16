@@ -1,11 +1,11 @@
 ---
 name: longrun-tts
-description: LongRun 任务开始/结束的语音播报（Edge 神经网络 TTS）。只在两个时刻说话：收到任务时说「<项目名> 开始任务，本轮可写/当前只读」，一轮结束时说「<项目名> 本轮任务结束」。包含音色/语速配置与 /tts-* 命令组。
+description: LongRun 任务开始/结束的语音播报。只在两个时刻说话：收到任务时说「<项目名> 开始任务，本轮可写/当前只读」，一轮结束时说「<项目名> 本轮任务结束」。固定短语预生成存仓库（audio/），运行时只合成变量（项目名、分钟数）；本地 TTS 优先，edge-tts 降级。
 ---
 
 # longrun-tts
 
-LongRun 的关键时刻语音播报。接 Edge 神经网络语音（edge-tts，免费、无需 API key）。
+LongRun 的关键时刻语音播报。
 
 ## 播报什么
 
@@ -14,26 +14,53 @@ LongRun 的关键时刻语音播报。接 Edge 神经网络语音（edge-tts，�
 | 时刻 | 内容 |
 |---|---|
 | 收到任务（UserPromptSubmit，非命令消息） | `<项目名> 开始任务，本轮可写 / 当前只读` |
+| flash 生效时收到任务 | `<项目名> 开始任务，还剩 N 分钟可写` |
 | 一轮结束（Stop） | `<项目名> 本轮任务结束` |
 
-**不逐条播报工具调用。** 逐条播报会淹没真正重要的信号，而且和别的语音 skill
-重叠。也不念用户输入（prompt 可能很长，且会泄露刚输入的内容）。
+**不播报轮次编号**。**不逐条播报工具调用**。也不念用户输入。
+
+## 架构：预生成固定片段 + 只合成变量
+
+```
+skills/longrun-tts/audio/          预生成片段（随仓库分发，git 里）
+  start_writable.mp3               开始任务，本轮可写
+  start_readonly.mp3               开始任务，当前只读
+  done.mp3                         本轮任务结束
+  flash_prefix.mp3                 开始任务，还剩
+  flash_suffix.mp3                 分钟可写
+  num_01.mp3 … num_60.mp3          一 … 六十
+
+运行时：项目名 → 合成并缓存到 <状态目录>/tts_cache/
+        分钟数（1-60）→ 直接读 num_XX.mp3，不联网
+```
+
+预生成片段是 `scripts/gen_tts_audio.py` 用 edge-tts 生成的（一次性，
+需要联网）。**使用者不需要装 TTS，也不需要联网** —— 只要跑本仓库的
+`agent-longrun hooks install`，`audio/` 会被复制到 `D:/longrun/audio`。
+
+### 降级顺序
+
+```
+1. 预生成片段（本地文件，永远可用）
+2. 本地 TTS 引擎：同目录放 tts_local.py，暴露 synthesize(text, cfg) -> bytes
+   例如 VoxCPM / Kokoro。存在且成功就用它
+3. edge-tts 云端免费（没有本地引擎时的降级；偶发连接被拒，重试 2 次）
+4. 全失败 → 静默跳过，不影响门禁
+```
+
+改过 `/tts-voice` 音色后，预生成片段（默认晓晓）会与配置不匹配 ——
+此时自动退回整句合成，不用片段。
 
 ## 实现位置
 
 | 文件 | 作用 |
 |---|---|
-| `tts.py` | 合成（edge-tts）与播放（pygame，失败退系统播放器） |
+| `tts.py` | 片段/缓存/合成/播放 |
 | `longrun_hook.py` | `_say_received()`（开始）、`handle_stop()`（结束）调用 `tts` |
+| `scripts/gen_tts_audio.py` | 重新生成 audio/ 片段 |
 | `<状态目录>/tts.json` | 配置，按 CLI profile 隔离 |
 
 状态目录 = `<项目根>/.longrun/<profile>/`（profile 一般是 `claude` 或 `codex`）。
-
-占位符：
-
-- `<项目名>` 取状态目录往上两级的目录名，即项目根目录的名字。
-- 写权限看 `state.json`：`status=in_progress` **且** `access_mode=writable`
-  **且** `write_lease_turn == turn_index`；或 flash 模式仍在有效期内。
 
 ## 命令
 
@@ -58,8 +85,6 @@ LongRun 的关键时刻语音播报。接 Edge 神经网络语音（edge-tts，�
 | `yunjian` | `zh-CN-YunjianNeural` | 男 |
 | `xiaoyi` | `zh-CN-XiaoyiNeural` | 女 |
 
-也可以直接传完整音色 ID（以 `Neural` 结尾）。
-
 ### 配置示例
 
 `<状态目录>/tts.json`：
@@ -80,7 +105,7 @@ LongRun 的关键时刻语音播报。接 Edge 神经网络语音（edge-tts，�
 pip install edge-tts pygame
 ```
 
-- `edge-tts`：合成（需要联网访问 `speech.platform.bing.com`）
+- `edge-tts`：合成变量（项目名）与预生成片段（仅需联网一次）
 - `pygame`：播放 mp3；缺失时退回系统播放器（`Media.SoundPlayer`）
 
 缺依赖**不会让门禁失效**：`longrun_hook.py` 里 `_HAS_TTS` 为 False 时
@@ -94,20 +119,26 @@ pip install edge-tts pygame
 - 播放失败 → 吞掉
 - 配置读不到 → 用默认值
 
-另外 edge-tts 走在线服务，实测偶发连接被拒（约 3 次挂 1 次）。
-`_synthesize` 失败后重试 2 次（间隔 0.6 秒），再失败才放弃。
-
 ## 播放为什么用独立进程
 
 hook 进程在 hook 返回后立刻被宿主回收，后台线程会跟着死，音频被截断。
-所以 `speak()` 派生意个 `DETACHED_PROCESS` 子进程（`tts.py --say-stdin`）
+所以 `speak_parts()` 派生 `DETACHED_PROCESS` 子进程（`tts.py --say-stdin`）
 把话说完；`/tts-test` 用 `blocking=True` 同步播放。
+
+## 重新生成片段
+
+```bash
+python scripts/gen_tts_audio.py
+```
+
+同一个音色 / 语速 / 音调（`zh-CN-XiaoxiaoNeural` / `-5%` / `+0Hz`），
+改配置常量要一起改。
 
 ## 手动测试
 
 ```bash
 cd D:/longrun
-python -c "import sys; sys.path.insert(0, '.'); import tts; from pathlib import Path; tts.say_received(Path('D:/someproject/.longrun/claude'), False, 1)"
+python -c "import sys; sys.path.insert(0, '.'); import tts; from pathlib import Path; tts.say_received(Path('D:/someproject/.longrun/claude'), False)"
 ```
 
 或直接发 `/tts-test`。

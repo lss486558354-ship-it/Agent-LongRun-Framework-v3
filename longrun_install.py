@@ -150,6 +150,14 @@ def write_runtime() -> None:
         if src.is_file():
             shutil.copy2(src, STATE_DIR / name)
 
+    # TTS 固定播报片段（预生成，随仓库分发）：复制到 <STATE_DIR>/audio
+    audio_src = package_dir() / "skills" / "longrun-tts" / "audio"
+    if audio_src.is_dir():
+        audio_dst = STATE_DIR / "audio"
+        audio_dst.mkdir(parents=True, exist_ok=True)
+        for mp3 in audio_src.glob("*.mp3"):
+            shutil.copy2(mp3, audio_dst / mp3.name)
+
 
 def write_launcher(cli: str) -> Path:
     profile = CLI_PROFILES[cli]
