@@ -363,3 +363,26 @@ python -m ruff check .
 - 临时项目目录下出现 `memory.db`、`raw_data/`、`.longrun/`
 - 路由器仓库的 `data/` 不再被写入
 - MCP 模式下 `MCPMemoryBackend._server_args()` 含 `--project_path`
+
+### 2026-12-24 · 会话级写租约（session-scoped leases）
+
+- 新增 `session_state.py`：会话标识解析（payload.session_id → transcript_path
+  哈希 → 环境变量 → 进程祖先生成持久化 UUID）、会话状态
+  `<state_dir>/sessions/<key>.json`、显式项目租约 `project_leases.json`、
+  租约结构（lease_id/project_id/session_id/turn_id/task_epoch/task_id/reason/
+  allowed_paths/allowed_ops/expires_at/consumed）与 realpath 规范化。
+- `longrun_hook.py` 门禁改为按会话校验：PreToolUse fail-closed、do_begin_turn
+  只推进当前会话、`/yes --path ... [--op ...] [--scope ...] [--ttl ...]`、
+  `--scope project` 必须显式 `--ttl`、flash 按会话/时间/路径/操作限制、
+  PostToolUse 记录 after_hash。
+- `audit_log.py` 增加 session_id/turn_id/lease_id/target_realpath/op/
+  before_hash/after_hash/scope/highlight/allowed_paths/allowed_ops。
+- `longrun_install.py` 的 MODULES 增加 `session_state.py`，Claude Code 安装增加
+  PostToolUse 条目，更新 `/yes` 等 slash command 说明；`pyproject.toml`
+  py-modules 增加 `session_state`。
+- 新增 `tests/test_session_leases.py`（A–F 最小回归 + 会话标识/项目租约/过期/
+  /no/bash/flash/审计/after_hash），更新 `tests/test_gate_security.py`。
+- 备份：`.backups/20261224_session-scoped-leases/`；问题记录：
+  `BUG_DESCRIPTION.md`。
+- 未改动 `LongRunAgent` 旧 API / `state_machine.py` / `workflow_manager.py`，
+  保持 Aigis `daemon/gate.py` 兼容；未提交、未推送。

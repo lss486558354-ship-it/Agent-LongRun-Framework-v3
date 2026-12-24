@@ -63,6 +63,17 @@ def record(
     global_only: bool = False,
     state_dir: Path | None = None,
     profile: str | None = None,
+    session_id: str | None = None,
+    turn_id: int | None = None,
+    lease_id: str | None = None,
+    target_realpath: str | None = None,
+    op: str | None = None,
+    before_hash: str | None = None,
+    after_hash: str | None = None,
+    scope: str | None = None,
+    highlight: bool = False,
+    allowed_paths: list[str] | None = None,
+    allowed_ops: list[str] | None = None,
 ) -> None:
     """写一条审计记录。调用方不应让它抛异常影响主流程。
 
@@ -88,6 +99,28 @@ def record(
         entry["turn"] = turn
     if profile:
         entry["profile"] = profile
+    if session_id:
+        entry["session_id"] = session_id
+    if turn_id is not None:
+        entry["turn_id"] = turn_id
+    if lease_id:
+        entry["lease_id"] = lease_id
+    if target_realpath:
+        entry["target_realpath"] = target_realpath
+    if op:
+        entry["op"] = op
+    if before_hash is not None:
+        entry["before_hash"] = before_hash
+    if after_hash is not None:
+        entry["after_hash"] = after_hash
+    if scope:
+        entry["scope"] = scope
+    if highlight:
+        entry["highlight"] = True
+    if allowed_paths:
+        entry["allowed_paths"] = list(allowed_paths)
+    if allowed_ops:
+        entry["allowed_ops"] = list(allowed_ops)
 
     try:
         _write(GLOBAL_LOG, entry)
@@ -116,6 +149,39 @@ def recent(target: Path, limit: int = 20) -> list[dict[str, Any]]:
         except ValueError:
             continue
     return out
+
+
+def find_last_write(
+    state_dir: Path,
+    *,
+    session_id: str | None = None,
+    target_realpath: str | None = None,
+    tool: str | None = None,
+    limit: int = 400,
+) -> dict[str, Any] | None:
+    """在项目审计日志里找最近一条匹配的 allow 写记录（用于补 after_hash）。"""
+    path = state_dir / "audit.jsonl"
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines[-limit:]):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("action") != "write":
+            continue
+        if session_id is not None and entry.get("session_id") != session_id:
+            continue
+        if target_realpath is not None and entry.get("target_realpath") != target_realpath:
+            continue
+        if tool is not None and entry.get("tool") != tool:
+            continue
+        return entry
+    return None
 
 
 def extract_paths(tool: str, tool_input: dict[str, Any]) -> list[str]:

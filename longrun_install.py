@@ -64,6 +64,7 @@ MODULES = (
     "audit_log.py",
     "danger_ops.py",
     "flash_mode.py",
+    "session_state.py",
     "workflow_manager.py",
     "state_machine.py",
     "memory_client.py",
@@ -79,37 +80,41 @@ CLI_PROFILES: dict[str, str] = {
 
 COMMANDS: dict[str, tuple[str, str, str]] = {
     "yes": (
-        "LongRun 授权本轮写入（最高权限）",
-        "/yes [-r <项目>] [原因]",
-        "给当前项目的 LongRun 门禁授权**本轮**写入。\n\n"
-        "- 只覆盖当前一轮，写完应 checkpoint() 收回\n"
-        "- 这是最高权限：flash 模式下禁止的危险操作（git push、rm -rf 等）也能放行\n"
-        '- 授权外部项目：`/yes -r "D:/其他项目" 原因`（路径含空格要加引号）',
+        "LongRun 授权当前会话本轮写入（声明路径与操作）",
+        "/yes --path <项目内路径>... [--op write_file|bash]... [--scope session|project] [--ttl 30m] [-r <项目>] [原因]",
+        "给当前会话的**当前一轮**授权写入。\n\n"
+        "- 必须用 `--path` 声明可写路径（可重复；`--path .` 表示项目根）；reason 只进审计，不算权限\n"
+        "- 默认 `--op write_file`、`--scope session`（仅当前会话当前轮，默认 60 分钟）\n"
+        "- 授权 Bash 需同时 `--path .` 与 `--op bash`（Bash 无法按路径约束）\n"
+        "- 跨会话共享必须显式 `--scope project --ttl 30m`，审计会高亮\n"
+        "- 只覆盖当前一轮，写完应 checkpoint() 收回",
     ),
     "no": (
-        "LongRun 收回写权限",
+        "LongRun 收回当前会话的写租约",
         "/no [-r <项目>]",
-        "收回当前项目的写权限，回到只读。\n\n只影响租约，不影响 flash 模式。",
+        "收回当前会话的写租约，以及本会话签发的项目级租约。\n\n"
+        "不影响其他会话，也不影响 flash 模式。",
     ),
     "longrun-init": (
         "在当前项目初始化 LongRun（.longrun 状态机），只读启动",
         "/longrun-init [-r <项目>]",
         "在当前项目根目录初始化 LongRun 状态机。\n\n"
-        "这一步只建任务，**权限仍是只读**。要写入，下一步发送 `/yes`。\n"
+        "这一步只建任务，**权限仍是只读**。要写入，下一步发送 `/yes --path ...`。\n"
         "已有任务时不会重置，只报告当前状态。",
     ),
     "longrun-flash": (
-        "LongRun FLASH 模式：一段时间内持续可写（默认 15 分钟）",
-        "/longrun-flash [分钟] [原因]",
-        "开启 flash 模式：指定时间内可连续写入，无需每轮 `/yes`。\n\n"
-        "到期自动失效。**危险操作仍被禁止**（git push、rm -rf 等），需要单独 `/yes`。\n"
-        "结束请发送 `/longrun-off`。",
+        "LongRun FLASH 模式（仅当前会话，限时 + 声明路径/操作）",
+        "/longrun-flash [分钟] [--path <路径>]... [--op write_file|bash]... [原因]",
+        "开启当前会话的限时连续写入（默认 15 分钟）。\n\n"
+        "- 默认路径为项目根、操作为 write_file + bash；可用 --path/--op 收紧\n"
+        "- 到期自动失效；危险操作（git push、rm -rf 等）仍被禁止，需要 /yes\n"
+        "- 结束请发送 `/longrun-off`。",
     ),
     "longrun-off": (
-        "关闭 LongRun FLASH 模式，恢复严格模式",
+        "关闭当前会话的 LongRun FLASH 模式",
         "/longrun-off [-r <项目>]",
-        "关闭 flash 模式，回到「每次写入都需要 `/yes`」。\n\n"
-        "只关闭 flash，不影响当前轮的 `/yes` 租约。",
+        "关闭当前会话的 flash 模式，回到「每次写入都需要 `/yes`」。\n\n"
+        "只关闭本会话的 flash，不影响当前轮的 `/yes` 租约。",
     ),
 }
 
@@ -236,22 +241,24 @@ def _hook_entry(command: str, matcher: str | None = None) -> dict:
 
 
 def _command_body(name: str, launcher: Path) -> str:
+    """生成 slash command 的提示词正文。
+
+    不再让模型用 Bash 去调用 hook 脚本 —— 真正的授权由宿主在
+    UserPromptSubmit 事件里直接派发 hook 完成（结果会出现在上下文中）。
+    让 Agent 自己跑 hook 等于把「自我授权」的口子留着。
+    """
     desc, title, note = COMMANDS[name]
-    cmd = str(launcher).replace("\\", "/")
     return (
         "---\n"
         f"description: {desc}\n"
         "---\n\n"
         f"# {title}\n\n"
-        "## 执行\n\n"
-        "以下命令会由 hook 读取 stdin 完成实际操作，输出到 stdout：\n\n"
-        "```bash\n"
-        f'printf \'{{"prompt":"{title.split()[0]} $ARGUMENTS","cwd":"%s"}}\' "$PWD" '
-        f'| "{cmd}"\n'
-        "```\n\n"
+        "该指令由宿主的 `UserPromptSubmit` hook 直接处理，结果会出现在上下文中。\n"
+        "**不要**用 Bash 调用 LongRun hook 脚本或授权脚本。\n\n"
+        f"用户参数：$ARGUMENTS\n\n"
         "## 说明\n\n"
         f"{note}\n\n"
-        "把脚本输出原样转述给用户，不要加工。\n"
+        "把上下文里的 LongRun 处理结果原样转述给用户，不要加工。\n"
     )
 
 
@@ -264,6 +271,7 @@ def install_claude() -> int:
     hooks = data.setdefault("hooks", {})
     entries = {
         "PreToolUse": _hook_entry(cmd, "Write|Edit|MultiEdit|NotebookEdit|Bash"),
+        "PostToolUse": _hook_entry(cmd, "Write|Edit|MultiEdit|NotebookEdit|Bash"),
         "UserPromptSubmit": _hook_entry(cmd),
         # Stop 负责结束播报：「<项目名> 完成任务」。
         "Stop": _hook_entry(cmd),

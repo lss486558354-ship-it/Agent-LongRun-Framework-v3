@@ -255,6 +255,80 @@ def _clips_compatible(cfg: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+class _PlaybackLock:
+    """跨进程播放锁：同一时刻只允许一个播报在响，后到的排队等待。
+
+    锁文件放在系统临时目录，按机器共享（不同项目/会话之间也互斥）。
+    等待超时后照常播放，避免丢失播报。
+    """
+
+    def __init__(self, timeout: float = 20.0) -> None:
+        self.timeout = timeout
+        self._fh: Any = None
+        self._locked = False
+
+    def __enter__(self) -> "_PlaybackLock":
+        try:
+            fh = open(Path(tempfile.gettempdir()) / "longrun-tts-play.lock", "a+b")
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._fh = fh
+                    self._locked = True
+                    return self
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        self._fh = fh
+                        return self
+                    time.sleep(0.05)
+        except OSError:
+            return self
+
+    def __exit__(self, *exc: Any) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is None:
+            return
+        try:
+            if self._locked:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def _play_serialized(blobs: list[bytes], volume: float) -> None:
+    """加跨进程锁后播放，避免两条播报叠在一起。"""
+    if not blobs:
+        return
+    with _PlaybackLock():
+        _play_many(blobs, volume)
+
+
 def _play_many(blobs: list[bytes], volume: float) -> None:
     """按顺序播放多段 mp3。"""
     if not blobs:
@@ -343,11 +417,14 @@ def _send(payload: dict[str, Any], blocking: bool) -> None:
         blobs = _render(payload.get("parts") or [], payload.get("cfg") or DEFAULT,
                         Path(payload.get("state_dir") or "."))
         try:
-            _play_many(blobs, (payload.get("cfg") or DEFAULT).get("volume", 1.0))
+            _play_serialized(blobs, (payload.get("cfg") or DEFAULT).get("volume", 1.0))
         except Exception:  # noqa: BLE001
             pass
         return
 
+    # 只在「派生子进程失败」时走同步兜底；
+    # 不能再对子进程 communicate(timeout=...) 等退出 —— 子进程要播完才退出，
+    # 超时抛异常后兜底又播一遍，同一句话会叠着响两遍。
     try:
         import subprocess
         import sys
@@ -364,20 +441,32 @@ def _send(payload: dict[str, Any], blocking: bool) -> None:
             )
         else:
             kwargs["start_new_session"] = True
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--say-stdin"],
             **kwargs,
-        ).communicate(json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=2)
-    except Exception:  # noqa: BLE001 - 派生出问题就同步兜底
+        )
+    except Exception:  # noqa: BLE001 - 派生失败才同步兜底
         try:
             blobs = _render(payload.get("parts") or [], payload.get("cfg") or DEFAULT,
                             Path(payload.get("state_dir") or "."))
             threading.Thread(
-                target=lambda: _play_many(blobs, (payload.get("cfg") or DEFAULT).get("volume", 1.0)),
+                target=lambda: _play_serialized(
+                    blobs, (payload.get("cfg") or DEFAULT).get("volume", 1.0)
+                ),
                 daemon=False,
             ).start()
         except Exception:  # noqa: BLE001
             pass
+        return
+
+    # 把 payload 写进 stdin 后立刻关闭，不等子进程播放结束。
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(data)
+            proc.stdin.close()
+    except OSError:
+        pass
 
 
 def speak_parts(parts: list[dict[str, Any]], state_dir: Path, *, blocking: bool = False) -> None:
@@ -429,7 +518,7 @@ def _cli() -> int:
     blobs = _render(parts, cfg, state_dir)
     if blobs:
         try:
-            _play_many(blobs, cfg.get("volume", 1.0))
+            _play_serialized(blobs, cfg.get("volume", 1.0))
         except Exception:  # noqa: BLE001
             pass
     return 0

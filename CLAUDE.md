@@ -65,6 +65,13 @@ start_task
 
 ## 读写门禁（单轮写租约）
 
+> Claude Code hook 层自 2026-12-24 起使用**会话级租约**（`session_state.py`）：
+> 租约绑定 `session_id + turn_id + allowed_paths + allowed_ops + 过期/消费`；
+> `/yes` 必须声明 `--path`，默认 `--op write_file`、`--scope session`；
+> `--scope project` 必须显式 `--ttl`；`do_begin_turn` 只推进当前会话的 turn，
+> 不再改写 canonical `state.json` 的 `access_mode/turn_index`。
+> 下面的 `LongRunAgent` API 仍保留原有单轮写租约语义（Aigis 等调用方兼容）。
+
 | 模式 | 用途 |
 |------|------|
 | `read_only`（默认） | 读取、检索、只读分析 |
