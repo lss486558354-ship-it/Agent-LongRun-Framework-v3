@@ -373,6 +373,7 @@ def _play_many(blobs: list[bytes], volume: float) -> None:
                     ],
                     check=False,
                     capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     timeout=30,
                 )
     finally:
@@ -435,9 +436,11 @@ def _send(payload: dict[str, Any], blocking: bool) -> None:
             "stderr": subprocess.DEVNULL,
         }
         if os.name == "nt":
+            # CREATE_NO_WINDOW hides the console for the detached python child;
+            # DETACHED_PROCESS alone lets Windows allocate a visible console.
             kwargs["creationflags"] = (
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
         else:
             kwargs["start_new_session"] = True

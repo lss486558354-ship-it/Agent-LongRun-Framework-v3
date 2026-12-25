@@ -74,6 +74,10 @@ def record(
     highlight: bool = False,
     allowed_paths: list[str] | None = None,
     allowed_ops: list[str] | None = None,
+    pending_id: str | None = None,
+    pending_tool: str | None = None,
+    pending_target: str | None = None,
+    approval_source: str | None = None,
 ) -> None:
     """写一条审计记录。调用方不应让它抛异常影响主流程。
 
@@ -121,6 +125,14 @@ def record(
         entry["allowed_paths"] = list(allowed_paths)
     if allowed_ops:
         entry["allowed_ops"] = list(allowed_ops)
+    if pending_id:
+        entry["pending_id"] = pending_id
+    if pending_tool:
+        entry["pending_tool"] = pending_tool
+    if pending_target:
+        entry["pending_target"] = pending_target
+    if approval_source:
+        entry["approval_source"] = approval_source
 
     try:
         _write(GLOBAL_LOG, entry)

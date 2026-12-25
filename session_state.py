@@ -40,7 +40,9 @@ from state_machine import _state_file_lock, now_iso
 
 SESSION_SCHEMA_VERSION = 1
 LEASE_SCHEMA_VERSION = 1
+PENDING_SCHEMA_VERSION = 1
 DEFAULT_SESSION_TTL_SECONDS = 60 * 60
+DEFAULT_PENDING_TTL_SECONDS = 10 * 60
 MAX_TTL_SECONDS = 480 * 60  # 8 小时
 DEFAULT_LOCK_TIMEOUT = 10.0
 
@@ -341,6 +343,7 @@ class SessionStore:
             "turn_index": 0,
             "access_mode": "read_only",
             "active_lease": None,
+            "pending_request": None,
             "flash": None,
             "created_at": now_iso(),
             "updated_at": now_iso(),
@@ -365,6 +368,7 @@ class SessionStore:
         data.setdefault("turn_index", 0)
         data.setdefault("access_mode", "read_only")
         data.setdefault("active_lease", None)
+        data.setdefault("pending_request", None)
         data.setdefault("flash", None)
         return data
 
@@ -474,6 +478,120 @@ def lease_time_valid(lease: dict[str, Any] | None, now: float | None = None) -> 
     if expires <= (now if now is not None else time.time()):
         return False, "租约已过期"
     return True, ""
+
+
+def make_pending_request(
+    *,
+    root: Path,
+    ident: SessionIdentity,
+    turn_id: int,
+    task_id: str,
+    task_epoch: str | None,
+    tool: str,
+    op: str,
+    allowed_paths: list[str],
+    allowed_ops: list[str],
+    target_realpath: str | None = None,
+    command: str = "",
+    reason: str = "",
+    ttl_seconds: int = DEFAULT_PENDING_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Build one pending human approval derived from a denied tool call.
+
+    The pending object is only a proposal; approval must still come from a
+    real user message (/yes) and is validated against session/turn/task.
+    """
+    now = time.time()
+    expires = now + max(1, int(ttl_seconds))
+    return {
+        "schema_version": PENDING_SCHEMA_VERSION,
+        "pending_id": uuid.uuid4().hex,
+        "project_id": project_id_for(root),
+        "session_id": ident.session_id,
+        "turn_id": int(turn_id),
+        "task_epoch": task_epoch,
+        "task_id": task_id,
+        "tool": tool,
+        "op": op,
+        "target_realpath": target_realpath,
+        "allowed_paths": list(allowed_paths),
+        "allowed_ops": list(allowed_ops),
+        "command": str(command or "")[:400],
+        "reason": str(reason or "")[:300],
+        "created_at": now_iso(),
+        "expires_at": float(expires),
+        "expires_at_iso": datetime.fromtimestamp(expires, tz=timezone.utc).isoformat(
+            timespec="seconds"
+        ),
+        "consumed": False,
+        "consumed_at": None,
+        "consumed_reason": None,
+    }
+
+
+def consume_pending(pending: dict[str, Any] | None, reason: str) -> dict[str, Any] | None:
+    if isinstance(pending, dict) and not pending.get("consumed"):
+        pending["consumed"] = True
+        pending["consumed_at"] = now_iso()
+        pending["consumed_reason"] = reason
+    return pending
+
+
+def pending_time_valid(
+    pending: dict[str, Any] | None,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    if not isinstance(pending, dict):
+        return False, "没有待批准请求"
+    if pending.get("consumed"):
+        return False, "待批准请求已处理"
+    try:
+        expires = float(pending.get("expires_at"))
+    except (TypeError, ValueError):
+        return False, "待批准请求缺少有效 expires_at"
+    if expires <= (now if now is not None else time.time()):
+        return False, "待批准请求已过期"
+    return True, ""
+
+
+def active_pending(
+    session_state: dict[str, Any] | None,
+    ident: SessionIdentity,
+    *,
+    task_id: str | None = None,
+    task_epoch: str | None = None,
+    root: Path | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Return the session's currently approvable pending request and why not."""
+    pending = (session_state or {}).get("pending_request")
+    if not isinstance(pending, dict):
+        return None, "当前会话没有待批准请求"
+    ok, why = pending_time_valid(pending, now)
+    if not ok:
+        return None, why
+    if pending.get("session_id") != ident.session_id:
+        return None, "待批准请求不属于当前会话"
+    if root is not None and pending.get("project_id") != project_id_for(root):
+        return None, "待批准请求 project_id 与当前项目不匹配"
+    try:
+        pending_turn = int(pending.get("turn_id"))
+    except (TypeError, ValueError):
+        return None, "待批准请求缺少 turn_id"
+    try:
+        current_turn = int((session_state or {}).get("turn_index") or 0)
+    except (TypeError, ValueError):
+        current_turn = 0
+    if pending_turn != current_turn:
+        return (
+            None,
+            f"待批准请求 turn_id={pending_turn} 与当前会话 turn_index={current_turn} 不匹配",
+        )
+    if task_id is not None and pending.get("task_id") != task_id:
+        return None, "待批准请求 task_id 与当前任务不匹配"
+    if task_epoch is not None and pending.get("task_epoch") != task_epoch:
+        return None, "待批准请求 task_epoch 与当前任务不匹配"
+    return pending, ""
 
 
 def session_lease_for(

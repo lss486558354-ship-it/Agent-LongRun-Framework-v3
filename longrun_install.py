@@ -80,10 +80,10 @@ CLI_PROFILES: dict[str, str] = {
 
 COMMANDS: dict[str, tuple[str, str, str]] = {
     "yes": (
-        "LongRun 授权当前会话本轮写入（声明路径与操作）",
-        "/yes --path <项目内路径>... [--op write_file|bash]... [--scope session|project] [--ttl 30m] [-r <项目>] [原因]",
-        "给当前会话的**当前一轮**授权写入。\n\n"
-        "- 必须用 `--path` 声明可写路径（可重复；`--path .` 表示项目根）；reason 只进审计，不算权限\n"
+        "LongRun 批准待处理写入请求，或显式预授权当前会话本轮写入",
+        "/yes  # 批准待处理请求；或 /yes --path <项目内路径>... [--op write_file|bash]... [--scope session|project] [--ttl 30m] [-r <项目>] [原因]",
+        "默认直接发送裸 **`/yes`**：批准 Agent 刚才被门禁拒绝的待处理请求（范围由被拒工具和路径推导并由系统校验），无需手输路径。\n\n"
+        "- 显式预授权时才用 `--path` 声明可写路径（可重复；`--path .` 表示项目根）；reason 只进审计，不算权限\n"
         "- 默认 `--op write_file`、`--scope session`（仅当前会话当前轮，默认 60 分钟）\n"
         "- 授权 Bash 需同时 `--path .` 与 `--op bash`（Bash 无法按路径约束）\n"
         "- 跨会话共享必须显式 `--scope project --ttl 30m`，审计会高亮\n"

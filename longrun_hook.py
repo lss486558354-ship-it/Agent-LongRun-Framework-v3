@@ -52,6 +52,7 @@ except Exception:  # noqa: BLE001 - 缺依赖时静默降级
 WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"})
 
 DEFAULT_FLASH_MINUTES = flash_mode.DEFAULT_MINUTES
+PENDING_TTL_SECONDS = session_state.DEFAULT_PENDING_TTL_SECONDS
 
 SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 
@@ -212,6 +213,119 @@ def _fmt_expires(lease: dict[str, Any] | None) -> str:
     return f"剩余 {left // 60} 分 {left % 60} 秒" + (f"（至 {iso}）" if iso else "")
 
 
+def _relative_display(root: Path, path: str | None) -> str:
+    if not path:
+        return "(项目根)"
+    try:
+        return Path(path).resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return str(path)
+
+
+def _pending_target_label(root: Path, pending: dict[str, Any]) -> str:
+    op = str(pending.get("op") or "")
+    if op == "bash":
+        command = " ".join(str(pending.get("command") or "").split())
+        return command[:160] or "(empty command)"
+    return _relative_display(root, pending.get("target_realpath"))
+
+
+def _pending_summary(root: Path, pending: dict[str, Any]) -> str:
+    tool = str(pending.get("tool") or "?")
+    op = str(pending.get("op") or "?")
+    target = _pending_target_label(root, pending)
+    if op == "bash":
+        return f"{tool} / bash：{target}"
+    return f"{tool} / write_file：{target}"
+
+
+def _pending_notice(
+    root: Path,
+    pending: dict[str, Any],
+    *,
+    existing: bool = False,
+) -> str:
+    label = "已有待批准" if existing else "待批准"
+    return (
+        f"\n\n📋 {label}：{_pending_summary(root, pending)}\n"
+        "输入 /yes 批准本轮写入，/no 取消。"
+    )
+
+
+def _maybe_record_pending(
+    root: Path,
+    ident: SessionIdentity | None,
+    tool: str,
+    tool_input: dict[str, Any],
+    result: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Record a pending human approval for an authorization-fixable denial."""
+    if ident is None or result.get("allow") is not False:
+        return None, False
+    op = str(result.get("op") or "")
+    if op not in ("write_file", "bash"):
+        return None, False
+    try:
+        st = load_canonical_state(root)
+    except Exception:  # noqa: BLE001 - fail closed, no pending when state unreadable
+        return None, False
+    if st is None or st.archive_pending or st.status.value != "in_progress":
+        return None, False
+    root_real = session_state.canonical_path(root)
+    if op == "write_file":
+        target = result.get("target_realpath")
+        if not target:
+            return None, False
+        target_key = session_state.path_key(session_state.canonical_path(target, root))
+        root_key = session_state.path_key(root_real)
+        if not session_state.is_within_path(target_key, root_key):
+            return None, False
+        allowed_paths = [str(target)]
+        allowed_ops = ["write_file"]
+        command = ""
+    else:
+        allowed_paths = [root_real]
+        allowed_ops = ["bash"]
+        command = str(tool_input.get("command") or "")[:400]
+    store = SessionStore(state_dir(root))
+    with store.locked(ident.session_key):
+        sess = store.load_session(ident, create=True)
+        existing, _why = session_state.active_pending(
+            sess,
+            ident,
+            task_id=str(st.task_id),
+            task_epoch=st.task_epoch,
+            root=root,
+        )
+        if existing is not None:
+            return existing, False
+        old = sess.get("pending_request")
+        if isinstance(old, dict):
+            session_state.consume_pending(old, "被新的拒绝请求替换")
+        try:
+            turn_id = int(sess.get("turn_index") or 0)
+        except (TypeError, ValueError):
+            turn_id = 0
+        pending = session_state.make_pending_request(
+            root=root,
+            ident=ident,
+            turn_id=turn_id,
+            task_id=str(st.task_id),
+            task_epoch=st.task_epoch,
+            tool=tool,
+            op=op,
+            allowed_paths=allowed_paths,
+            allowed_ops=allowed_ops,
+            target_realpath=result.get("target_realpath"),
+            command=command,
+            reason="待批准写入请求",
+            ttl_seconds=PENDING_TTL_SECONDS,
+        )
+        sess["pending_request"] = pending
+        store.save_session(sess)
+        return pending, True
+
+
 def _evaluate_write(
     root: Path,
     ident: SessionIdentity | None,
@@ -330,7 +444,7 @@ def _evaluate_write(
         result["reason"] = (
             f"LongRun 门禁：当前会话只读（turn {result['turn_id']}，{detail}）。"
             f"「{tool}」被拒绝。\n"
-            "发送 /yes --path <项目内路径> [--op write_file] ... 授权，"
+            "发送 /yes 批准待处理请求，或 /yes --path <项目内路径> 显式授权，"
             "或 /longrun-flash。"
         )
     else:
@@ -518,6 +632,10 @@ def do_begin_turn(root: Path, actor: Path | None = None, ident: SessionIdentity 
         if isinstance(old, dict):
             old_id = str(old.get("lease_id") or "") or None
             session_state.consume_lease(old, "新轮次收回上一轮租约")
+        old_pending = sess.get("pending_request")
+        if isinstance(old_pending, dict):
+            session_state.consume_pending(old_pending, "新轮次清除待批准请求")
+        sess["pending_request"] = None
         sess["active_lease"] = None
         sess["access_mode"] = "read_only"
         sess["turn_index"] = previous_turn + 1 if previous_turn > 0 else 1
@@ -841,36 +959,47 @@ def do_yes(
     if ident is None:
         return "❌ LongRun：无法识别当前会话，拒绝授权写入（fail-closed）。"
     opts = opts or {}
+    from_pending = bool(opts.get("from_pending"))
     scope = str(opts.get("scope") or "session").lower()
-    if scope not in ("session", "project"):
-        return f"❌ LongRun：--scope 只能是 session 或 project（收到 {scope!r}）。"
-    ttl_raw = opts.get("ttl_raw")
-    if scope == "project" and not ttl_raw:
-        return "❌ LongRun：项目级租约必须显式带 --ttl（例如 --scope project --ttl 30m）。"
-    ttl_seconds, err = parse_ttl(ttl_raw, session_state.DEFAULT_SESSION_TTL_SECONDS)
-    if err:
-        return f"❌ LongRun：{err}"
+    allowed_paths: list[str] = []
+    ops: list[str] = []
+    pending_info: dict[str, Any] | None = None
+    ttl_raw: str | None = None
 
-    allowed_paths, err = _resolve_allowed_paths(root, list(opts.get("paths") or []))
-    if err:
-        return (
-            f"❌ LongRun：{err}。\n"
-            "用法：/yes --path <项目内路径>... [--op write_file] [--op bash] "
-            "[--scope session] [--ttl 30m] [原因]"
-        )
-    ops, err = _resolve_ops(list(opts.get("ops") or []))
-    if err:
-        return f"❌ LongRun：{err}"
-    if "bash" in ops:
-        root_key = session_state.path_key(session_state.canonical_path(root))
-        allowed_keys = {session_state.path_key(p) for p in allowed_paths}
-        if root_key not in allowed_keys:
+    if from_pending:
+        if scope != "session":
+            return "❌ LongRun：待批准请求只支持当前会话当前轮。"
+        ttl_seconds = session_state.DEFAULT_SESSION_TTL_SECONDS
+    else:
+        if scope not in ("session", "project"):
+            return f"❌ LongRun：--scope 只能是 session 或 project（收到 {scope!r}）。"
+        ttl_raw = opts.get("ttl_raw")
+        if scope == "project" and not ttl_raw:
+            return "❌ LongRun：项目级租约必须显式带 --ttl（例如 --scope project --ttl 30m）。"
+        ttl_seconds, err = parse_ttl(ttl_raw, session_state.DEFAULT_SESSION_TTL_SECONDS)
+        if err:
+            return f"❌ LongRun：{err}"
+
+        allowed_paths, err = _resolve_allowed_paths(root, list(opts.get("paths") or []))
+        if err:
             return (
-                "❌ LongRun：Bash 不受路径约束；授权 bash 必须同时把项目根加入路径"
-                "（--path .）。"
+                f"❌ LongRun：{err}。\n"
+                "用法：/yes 批准待处理请求；或 /yes --path <项目内路径>... "
+                "[--op write_file] [--op bash] [--scope session] [--ttl 30m] [原因]"
             )
+        ops, err = _resolve_ops(list(opts.get("ops") or []))
+        if err:
+            return f"❌ LongRun：{err}"
+        if "bash" in ops:
+            root_key = session_state.path_key(session_state.canonical_path(root))
+            allowed_keys = {session_state.path_key(p) for p in allowed_paths}
+            if root_key not in allowed_keys:
+                return (
+                    "❌ LongRun：Bash 不受路径约束；授权 bash 必须同时把项目根加入路径"
+                    "（--path .）。"
+                )
+        reason = (reason or "").strip() or "用户 /yes 授权"
 
-    reason = (reason or "").strip() or "用户 /yes 授权"
     state, err = _ensure_active_task(root)
     if err:
         _audit(
@@ -888,6 +1017,65 @@ def do_yes(
     store = SessionStore(state_dir(root))
     with store.locked(ident.session_key):
         sess = store.load_session(ident)
+        if from_pending:
+            candidate, why = session_state.active_pending(
+                sess,
+                ident,
+                task_id=task_id,
+                task_epoch=task_epoch,
+                root=root,
+            )
+            if candidate is None:
+                old_pending = sess.get("pending_request")
+                if isinstance(old_pending, dict):
+                    session_state.consume_pending(old_pending, f"失效：{why}")
+                    sess["pending_request"] = None
+                    store.save_session(sess)
+                _audit(
+                    root,
+                    "deny",
+                    f"没有有效的待批准请求：{why}",
+                    actor=actor,
+                    session_id=ident.session_id,
+                )
+                return (
+                    f"❌ LongRun：没有有效的待批准请求（{why}）。\n"
+                    "让 Agent 重新发起写入请求，或用 /yes --path <项目内路径> 显式授权。"
+                )
+            allowed_paths, err = _resolve_allowed_paths(
+                root, list(candidate.get("allowed_paths") or [])
+            )
+            if err:
+                session_state.consume_pending(candidate, f"无效：{err}")
+                sess["pending_request"] = None
+                store.save_session(sess)
+                return f"❌ LongRun：待批准请求路径无效（{err}），已清除。"
+            ops, err = _resolve_ops(list(candidate.get("allowed_ops") or []))
+            if err:
+                session_state.consume_pending(candidate, f"无效：{err}")
+                sess["pending_request"] = None
+                store.save_session(sess)
+                return f"❌ LongRun：待批准请求操作无效（{err}），已清除。"
+            if "bash" in ops:
+                root_key = session_state.path_key(session_state.canonical_path(root))
+                allowed_keys = {session_state.path_key(p) for p in allowed_paths}
+                if root_key not in allowed_keys:
+                    session_state.consume_pending(candidate, "无效：bash 缺少项目根路径")
+                    sess["pending_request"] = None
+                    store.save_session(sess)
+                    return "❌ LongRun：待批准请求的 bash 范围无效，已清除。"
+            scope = "session"
+            ttl_seconds = session_state.DEFAULT_SESSION_TTL_SECONDS
+            reason = f"用户 /yes 批准待处理请求：{_pending_summary(root, candidate)}"
+            session_state.consume_pending(candidate, "用户 /yes 批准")
+            sess["pending_request"] = None
+            pending_info = candidate
+        else:
+            old_pending = sess.get("pending_request")
+            if isinstance(old_pending, dict):
+                session_state.consume_pending(old_pending, "被新的 /yes 替换")
+                sess["pending_request"] = None
+
         old = sess.get("active_lease")
         old_id = old.get("lease_id") if isinstance(old, dict) else None
         if isinstance(old, dict):
@@ -940,6 +1128,11 @@ def do_yes(
             )
 
     highlight = scope == "project"
+    pending_id = str(pending_info.get("pending_id") or "") if pending_info else None
+    pending_tool = str(pending_info.get("tool") or "") if pending_info else None
+    pending_target = (
+        _pending_target_label(root, pending_info) if pending_info else None
+    )
     _audit(
         root,
         "yes",
@@ -952,6 +1145,10 @@ def do_yes(
         highlight=highlight,
         allowed_paths=allowed_paths,
         allowed_ops=ops,
+        pending_id=pending_id,
+        pending_tool=pending_tool,
+        pending_target=pending_target,
+        approval_source="pending" if pending_info else "explicit",
     )
     scope_text = "项目级租约（显式跨会话共享）" if scope == "project" else "当前会话当前轮"
     replaced = f"；已关闭旧租约 {old_id[:12]}" if old_id else ""
@@ -960,6 +1157,14 @@ def do_yes(
         if scope == "project"
         else ""
     )
+    if pending_info:
+        return (
+            f"✅ LongRun：已批准待处理请求（轮次 {turn_id}，会话 {ident.session_id}，"
+            f"租约 {lease['lease_id'][:12]}{replaced}）。\n"
+            f"范围：{scope_text}；路径：{', '.join(allowed_paths)}；"
+            f"操作：{', '.join(ops)}；有效期：{_fmt_expires(lease)}。\n"
+            "写入完成后应 checkpoint() 收回租约。"
+        )
     return (
         f"✅ LongRun：本轮已授权（轮次 {turn_id}，会话 {ident.session_id}，"
         f"租约 {lease['lease_id'][:12]}{replaced}）。\n"
@@ -975,6 +1180,8 @@ def do_no(root: Path, actor: Path | None = None, ident: SessionIdentity | None =
     store = SessionStore(state_dir(root))
     revoked: list[str] = []
     turn_id: int | None = None
+    pending_id: str | None = None
+    cancelled_pending = False
     with store.locked(ident.session_key):
         sess = store.load_session(ident)
         try:
@@ -985,6 +1192,13 @@ def do_no(root: Path, actor: Path | None = None, ident: SessionIdentity | None =
         if isinstance(old, dict) and not old.get("consumed"):
             session_state.consume_lease(old, "用户 /no 收回")
             revoked.append(str(old.get("lease_id") or ""))
+        old_pending = sess.get("pending_request")
+        if isinstance(old_pending, dict):
+            pending_id = str(old_pending.get("pending_id") or "") or None
+            if not old_pending.get("consumed"):
+                session_state.consume_pending(old_pending, "用户 /no 取消")
+                cancelled_pending = True
+        sess["pending_request"] = None
         sess["active_lease"] = None
         sess["access_mode"] = "read_only"
         store.save_session(sess)
@@ -1015,9 +1229,19 @@ def do_no(root: Path, actor: Path | None = None, ident: SessionIdentity | None =
         session_id=ident.session_id,
         turn_id=turn_id,
         lease_id=revoked[0] if revoked else None,
+        pending_id=pending_id,
+        approval_source="no",
     )
-    if not revoked:
+    if not revoked and not cancelled_pending:
         return "ℹ️ 当前会话没有可收回的写租约（flash 不受 /no 影响，需 /longrun-off）。"
+    if not revoked:
+        return "✅ LongRun：已取消待批准请求，当前保持只读。"
+    if cancelled_pending:
+        return (
+            "✅ LongRun：已取消待批准请求并收回当前会话写权限（关闭租约："
+            + ", ".join(item[:12] for item in revoked)
+            + "）。当前为只读。"
+        )
     return (
         "✅ LongRun：已收回当前会话的写权限（关闭租约："
         + ", ".join(item[:12] for item in revoked)
@@ -1198,8 +1422,29 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> int:
             "scope": result.get("scope"),
         }
         if not result["allow"]:
+            pending = None
+            pending_existing = False
+            try:
+                pending, created = _maybe_record_pending(
+                    root, ident, tool, tool_input, result
+                )
+                pending_existing = pending is not None and not created
+            except Exception:  # noqa: BLE001 - pending is best effort, deny stays
+                pending = None
+            if pending is not None:
+                common["pending_id"] = str(pending.get("pending_id") or "")
+                common["pending_tool"] = tool
+                common["pending_target"] = _pending_target_label(root, pending)
+                common["approval_source"] = (
+                    "pending-existing" if pending_existing else "pending-created"
+                )
             _audit(root, "deny", result["reason"].split("\n")[0], tool, paths, **common)
-            emit_pre("deny", result["reason"] + (f"\n\n{warning}" if warning else ""))
+            reason_text = result["reason"]
+            if pending is not None:
+                reason_text += _pending_notice(
+                    root, pending, existing=pending_existing
+                )
+            emit_pre("deny", reason_text + (f"\n\n{warning}" if warning else ""))
             return 0
 
         _audit(
@@ -1458,6 +1703,16 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
 
     try:
         if head == "/yes":
+            if not rest.strip():
+                if ident is None:
+                    emit_context(
+                        "❌ LongRun：无法识别当前会话（payload 缺少 session_id/"
+                        "transcript_path），拒绝授权写入（fail-closed）。"
+                    )
+                    return 0
+                text = do_yes(actor, "", actor, ident, {"from_pending": True})
+                emit_context(text + _cross_note(actor, actor))
+                return 0
             opts, err = parse_yes_args(rest.strip(), actor)
             if err or opts is None:
                 emit_context(f"❌ LongRun：{err or '参数解析失败'}")
@@ -1535,8 +1790,8 @@ def handle_session_start(payload: dict[str, Any]) -> int:
                 turn = int(sess.get("turn_index") or 0)
             emit_context(
                 f"LongRun：{state_text} / 当前会话只读（turn {turn}，"
-                f"session {ident.session_id}）。写操作需要 "
-                "/yes --path <项目内路径> 或 /longrun-flash。",
+                f"session {ident.session_id}）。写操作会先被拒绝并给出待批准请求："
+                "发送 /yes 批准本轮；也可 /yes --path <项目内路径> 预授权或 /longrun-flash。",
                 event="SessionStart",
             )
         else:
